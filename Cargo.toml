@@ -27,5 +27,5 @@ tray-icon = { version = "0.19", optional = true }
 
 [profile.release]
 opt-level = 2
-lto = true
+lto = "thin"
 strip = true
