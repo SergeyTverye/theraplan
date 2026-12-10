@@ -37,9 +37,12 @@ jobs:
       - name: Build installer (Inno Setup)
         if: runner.os == 'Windows'
         shell: pwsh
+        # На windows-latest (Server 2025) Inno Setup больше не предустановлен — ставим сами.
         run: |
+          choco install innosetup -y --no-progress
           $ver = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
-          iscc /DAPPVER=$ver packaging/theraplan.iss
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" /DAPPVER=$ver packaging\theraplan.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Copy-Item packaging/Output/theraplan-setup.exe theraplan-setup-win64.exe
 
       - name: Package (Windows, portable)

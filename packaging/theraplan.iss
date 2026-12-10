@@ -1,5 +1,5 @@
 ; Inno Setup: инсталлятор Theraplan для Windows.
-; Сборка: iscc /DAPPVER=<версия> packaging/theraplan.iss
+; Сборка: iscc /DAPPVER=<версия> packaging\theraplan.iss
 ; Установка в пользовательский профиль, без прав администратора.
 
 #ifndef APPVER
@@ -23,12 +23,10 @@ WizardStyle=modern
 UninstallDisplayName=Theraplan
 UninstallDisplayIcon={app}\theraplan.exe
 ArchitecturesInstallIn64BitMode=x64compatible
+CloseApplications=yes
 
 [Tasks]
-Name: "desktopicon"; \
-    Description: "{cm:CreateDesktopIcon}"; \
-    GroupDescription: "{cm:AdditionalIcons}"; \
-    Flags: unchecked
+Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
 Source: "..\target\release\theraplan.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -38,10 +36,9 @@ Name: "{group}\Theraplan"; Filename: "{app}\theraplan.exe"
 Name: "{autodesktop}\Theraplan"; Filename: "{app}\theraplan.exe"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\theraplan.exe"; Description: "{cm:LaunchProgram,Theraplan}"; \
-    Flags: nowait postinstall skipifsilent
+Filename: "{app}\theraplan.exe"; Description: "{cm:LaunchProgram,Theraplan}"; Flags: nowait postinstall skipifsilent
 
 ; При удалении убираем запись автозапуска, которую приложение могло создать в настройках.
+; Записи в %LOCALAPPDATA%\theraplan (sessions.json, settings.json) при удалении не трогаем.
 [UninstallRun]
-Filename: "reg.exe"; Parameters: 'delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v Theraplan /f'; \
-    Flags: runhidden; RunOnceId: "DelAutostart"
+Filename: "reg.exe"; Parameters: "delete ""HKCU\Software\Microsoft\Windows\CurrentVersion\Run"" /v Theraplan /f"; Flags: runhidden; RunOnceId: "DelAutostart"
