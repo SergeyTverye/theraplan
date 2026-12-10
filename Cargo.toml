@@ -1,0 +1,31 @@
+[package]
+name = "theraplan"
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.77"
+description = "Расписание сессий для психолога: календарь, клиенты, напоминания, работа в фоне"
+license = "MIT"
+keywords = ["calendar", "psychology", "scheduler", "gui"]
+categories = ["gui"]
+
+[features]
+default = ["tray", "notify"]
+# Значок в трее (на Linux используются GTK + libappindicator)
+tray = ["dep:tray-icon"]
+# Системные уведомления о предстоящих сессиях
+notify = ["dep:notify-rust"]
+
+[dependencies]
+eframe = "0.29"
+chrono = { version = "0.4", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+dirs = "5"
+
+notify-rust = { version = "4", optional = true }
+tray-icon = { version = "0.19", optional = true }
+
+[profile.release]
+opt-level = 2
+lto = true
+strip = true
