@@ -30,6 +30,28 @@ impl SessionKind {
     }
 }
 
+/// Вариант звукового сигнала напоминания.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SoundKind {
+    Off,
+    Soft,
+    Bell,
+}
+
+impl SoundKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Без звука",
+            Self::Soft => "Мягкий сигнал",
+            Self::Bell => "Звонкий сигнал",
+        }
+    }
+    pub fn all() -> [SoundKind; 3] {
+        [SoundKind::Off, SoundKind::Soft, SoundKind::Bell]
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Session {
     pub id: u64,
@@ -219,10 +241,18 @@ pub struct Settings {
     pub default_reminder_min: u32,
     #[serde(default = "default_true")]
     pub notifications: bool,
+    #[serde(default = "default_sound")]
+    pub sound: SoundKind,
+    #[serde(default)]
+    pub autostart: bool,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_sound() -> SoundKind {
+    SoundKind::Soft
 }
 
 impl Default for Settings {
@@ -230,6 +260,8 @@ impl Default for Settings {
         Self {
             default_reminder_min: default_reminder(),
             notifications: true,
+            sound: default_sound(),
+            autostart: false,
         }
     }
 }

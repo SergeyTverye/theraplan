@@ -1,6 +1,6 @@
 [package]
 name = "theraplan"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 rust-version = "1.77"
 description = "Расписание сессий для психолога: календарь, клиенты, напоминания, работа в фоне"
@@ -24,6 +24,10 @@ dirs = "5"
 
 notify-rust = { version = "4", optional = true }
 tray-icon = { version = "0.19", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+# Автозапуск через HKCU\Software\Microsoft\Windows\CurrentVersion\Run
+winreg = "0.52"
 
 [profile.release]
 opt-level = 2

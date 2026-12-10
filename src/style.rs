@@ -4,6 +4,8 @@ pub const BG: Color32 = Color32::from_rgb(15, 17, 22);
 pub const PANEL: Color32 = Color32::from_rgb(23, 26, 33);
 pub const SURFACE: Color32 = Color32::from_rgb(30, 34, 43);
 pub const SURFACE_HOVER: Color32 = Color32::from_rgb(38, 43, 54);
+/// Ячейки сетки за пределами месяца: чуть темнее SURFACE, светлее BG.
+pub const OUTSIDE: Color32 = Color32::from_rgb(20, 23, 29);
 pub const ACCENT: Color32 = Color32::from_rgb(139, 124, 246);
 pub const ACCENT_SOFT: Color32 = Color32::from_rgb(64, 60, 108);
 pub const TEXT: Color32 = Color32::from_rgb(230, 233, 240);

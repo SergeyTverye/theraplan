@@ -1,0 +1,1102 @@
+diff --git a/.github/workflows/apply-patch.yml b/.github/workflows/apply-patch.yml
+index 6e0554e..aa2f6ac 100644
+--- a/.github/workflows/apply-patch.yml
++++ b/.github/workflows/apply-patch.yml
+@@ -3,7 +3,9 @@ on:
+   workflow_dispatch:
+ permissions:
+   contents: write
+-  jobs:
++  actions: write
++
++jobs:
+   apply:
+     runs-on: ubuntu-latest
+     steps:
+diff --git a/.github/workflows/build.yml b/.github/workflows/build.yml
+index 3fc5deb..45bdf02 100644
+--- a/.github/workflows/build.yml
++++ b/.github/workflows/build.yml
+@@ -34,6 +34,14 @@ jobs:
+         if: runner.os == 'Windows'
+         run: cargo build --release
+ 
++      - name: Build installer (Inno Setup)
++        if: runner.os == 'Windows'
++        shell: pwsh
++        run: |
++          $ver = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
++          iscc /DAPPVER=$ver packaging/theraplan.iss
++          Copy-Item packaging/Output/theraplan-setup.exe theraplan-setup-win64.exe
++
+       - name: Package (Windows, portable)
+         if: runner.os == 'Windows'
+         shell: pwsh
+@@ -54,6 +62,7 @@ jobs:
+           name: theraplan-${{ matrix.os }}
+           path: |
+             theraplan-portable-win64.zip
++            theraplan-setup-win64.exe
+             theraplan-linux-x64.zip
+             theraplan-macos.zip
+ 
+@@ -73,7 +82,7 @@ jobs:
+       - name: Rename packages with version
+         run: |
+           VER="${GITHUB_REF_NAME#v}"
+-          for f in theraplan-portable-win64.zip theraplan-linux-x64.zip theraplan-macos.zip; do
++          for f in theraplan-portable-win64.zip theraplan-setup-win64.exe theraplan-linux-x64.zip theraplan-macos.zip; do
+             [ -f "dist/$f" ] && mv "dist/$f" "dist/${f%.*}-$VER.${f##*.}"
+           done
+           ls -l dist
+@@ -85,3 +94,4 @@ jobs:
+           generate_release_notes: true
+           files: |
+             dist/*.zip
++            dist/*.exe
+diff --git a/Cargo.lock b/Cargo.lock
+index ea252bf..407558d 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -3571,7 +3571,7 @@ dependencies = [
+ 
+ [[package]]
+ name = "theraplan"
+-version = "1.0.0"
++version = "1.1.0"
+ dependencies = [
+  "chrono",
+  "dirs 5.0.1",
+@@ -3580,6 +3580,7 @@ dependencies = [
+  "serde",
+  "serde_json",
+  "tray-icon",
++ "winreg",
+ ]
+ 
+ [[package]]
+@@ -4744,6 +4745,16 @@ dependencies = [
+  "memchr",
+ ]
+ 
++[[package]]
++name = "winreg"
++version = "0.52.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "a277a57398d4bfa075df44f501a17cfdf8542d224f0d36095a2adc7aee4ef0a5"
++dependencies = [
++ "cfg-if",
++ "windows-sys 0.48.0",
++]
++
+ [[package]]
+ name = "writeable"
+ version = "0.6.4"
+diff --git a/Cargo.toml b/Cargo.toml
+index 4ceecb3..3869a0c 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -1,6 +1,6 @@
+ [package]
+ name = "theraplan"
+-version = "1.0.0"
++version = "1.1.0"
+ edition = "2021"
+ rust-version = "1.77"
+ description = "Расписание сессий для психолога: календарь, клиенты, напоминания, работа в фоне"
+@@ -25,6 +25,10 @@ dirs = "5"
+ notify-rust = { version = "4", optional = true }
+ tray-icon = { version = "0.19", optional = true }
+ 
++[target.'cfg(windows)'.dependencies]
++# Автозапуск через HKCU\Software\Microsoft\Windows\CurrentVersion\Run
++winreg = "0.52"
++
+ [profile.release]
+ opt-level = 2
+ lto = "thin"
+diff --git a/README.md b/README.md
+index 4e00e89..51578a2 100644
+--- a/README.md
++++ b/README.md
+@@ -5,14 +5,22 @@
+ 
+ ## Возможности
+ 
+-- **Календарь** — месячная сетка, точки под числами показывают занятые дни, клик по дню открывает список сессий.
++- **Календарь** — весь месяц виден сразу в виде сетки; «сегодня» подсвечено, на каждом дне показаны записи (время и клиент). Клик по дню открывает его список сессий ниже.
+ - **Записи о сессиях** — клиент, дата и время, длительность, формат (онлайн/очно), стоимость и отметка об оплате, заметка.
+-- **Напоминания** — системное уведомление за 5/15/30/60 минут до начала сессии; время можно задать для каждой записи отдельно.
++- **Напоминания** — системное уведомление и звуковой сигнал за 5/15/30/60 минут до начала сессии; время и звук настраиваются глобально и для каждой записи отдельно.
++- **Автозапуск** — Theraplan можно включить в автозагрузку системы прямо из настроек (Windows — реестр, Linux — XDG autostart, macOS — LaunchAgent).
+ - **Фоновый режим** — окно закрывается в трей, приложение продолжает следить за расписанием и напоминать.
+ - **Обзор** — статистика за день/неделю/месяц: количество сессий, часы, доход и доля оплаченного; список ближайших сессий.
+ - **Экспорт** — выгрузка всех записей в CSV одним кликом.
+ - **Приватность** — данные в `sessions.json` локально, без облака и аккаунтов.
+ 
++## Установка
++
++- **Windows** — `TheraplanSetup-<версия>.exe` из релиза: ставит приложение в профиль пользователя
++  (без прав администратора), создаёт ярлык в меню «Пуск» и полноценную запись в списке «Установка и удаление программ».
++  Рядом с ним есть и портативный `theraplan-portable-win64.zip`, если инсталлятор не нужен.
++- **Linux / macOS** — zip-архивы из релиза.
++
+ ## Сборка
+ 
+ ```bash
+@@ -41,7 +49,7 @@ cargo check --no-default-features
+ - **+ Записать клиента** — добавить сессию на выбранный день.
+ - Кнопка **Оплата** на карточке — отметить, что сессия оплачена.
+ - **Обзор** — сводка по практике и ближайшие сессии.
+-- **Настройки** — время напоминания по умолчанию, включение уведомлений, путь к данным, экспорт CSV.
++- **Настройки** — время напоминания по умолчанию, уведомления и звук (с кнопкой «Прослушать»), автозапуск, путь к данным, экспорт CSV.
+ - Крестик закрывает окно, но не выход из приложения: Theraplan сворачивается в трей.
+   Полный выход — правой кнопкой по значку в трее → «Выход».
+ 
+diff --git a/packaging/theraplan.iss b/packaging/theraplan.iss
+new file mode 100644
+index 0000000..1631d6c
+--- /dev/null
++++ b/packaging/theraplan.iss
+@@ -0,0 +1,47 @@
++; Inno Setup: инсталлятор Theraplan для Windows.
++; Сборка: iscc /DAPPVER=<версия> packaging/theraplan.iss
++; Установка в пользовательский профиль, без прав администратора.
++
++#ifndef APPVER
++  #define APPVER "0"
++#endif
++
++[Setup]
++AppId={{7A3E1C58-9B4F-4D62-AF31-C65E8B0D4A29}
++AppName=Theraplan
++AppVersion={#APPVER}
++AppPublisher=SergeyTverye
++DefaultDirName={localappdata}\Programs\Theraplan
++DefaultGroupName=Theraplan
++PrivilegesRequired=lowest
++DisableProgramGroupPage=yes
++OutputDir=Output
++OutputBaseFilename=theraplan-setup
++Compression=lzma2
++SolidCompression=yes
++WizardStyle=modern
++UninstallDisplayName=Theraplan
++UninstallDisplayIcon={app}\theraplan.exe
++ArchitecturesInstallIn64BitMode=x64compatible
++
++[Tasks]
++Name: "desktopicon"; \
++    Description: "{cm:CreateDesktopIcon}"; \
++    GroupDescription: "{cm:AdditionalIcons}"; \
++    Flags: unchecked
++
++[Files]
++Source: "..\target\release\theraplan.exe"; DestDir: "{app}"; Flags: ignoreversion
++
++[Icons]
++Name: "{group}\Theraplan"; Filename: "{app}\theraplan.exe"
++Name: "{autodesktop}\Theraplan"; Filename: "{app}\theraplan.exe"; Tasks: desktopicon
++
++[Run]
++Filename: "{app}\theraplan.exe"; Description: "{cm:LaunchProgram,Theraplan}"; \
++    Flags: nowait postinstall skipifsilent
++
++; При удалении убираем запись автозапуска, которую приложение могло создать в настройках.
++[UninstallRun]
++Filename: "reg.exe"; Parameters: 'delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v Theraplan /f'; \
++    Flags: runhidden; RunOnceId: "DelAutostart"
+diff --git a/src/app.rs b/src/app.rs
+index 4726fab..90bb882 100644
+--- a/src/app.rs
++++ b/src/app.rs
+@@ -5,10 +5,14 @@ use std::time::{Duration, Instant};
+ use chrono::{Datelike, Local, NaiveDate};
+ use eframe::egui::{self, pos2, Align, Align2, Color32, Layout, RichText, Rounding, Sense, Ui, Vec2};
+ 
+-use crate::model::{Draft, Session, SessionKind, Settings, DURATIONS, REMINDER_OPTIONS};
++use crate::model::{
++    Draft, Session, SessionKind, Settings, SoundKind, DURATIONS, REMINDER_OPTIONS,
++};
+ use crate::tray;
+ 
++use crate::autostart;
+ use crate::reminders;
++use crate::sound;
+ use crate::storage;
+ use crate::style::*;
+ 
+@@ -40,6 +44,7 @@ enum Action {
+ pub struct TheraplanApp {
+     sessions: Arc<Mutex<Vec<Session>>>,
+     notify_enabled: Arc<Mutex<bool>>,
++    sound_kind: Arc<Mutex<SoundKind>>,
+     settings: Settings,
+     tab: Tab,
+     view_year: i32,
+@@ -58,9 +63,21 @@ impl TheraplanApp {
+         let sessions = storage::load_sessions();
+         let next_id = sessions.iter().map(|s| s.id).max().unwrap_or(0) + 1;
+         let sessions = Arc::new(Mutex::new(sessions));
+-        let settings = storage::load_settings();
++        let mut settings = storage::load_settings();
++        // Синхронизируем флажок автозапуска с реальным состоянием системы:
++        // если пункт автозапуска кто-то удалил, отражаем это в настройках.
++        let actual = autostart::is_enabled();
++        if actual != settings.autostart {
++            settings.autostart = actual;
++            storage::save_settings(&settings);
++        }
+ 
+-        reminders::spawn(sessions.clone(), Arc::new(Mutex::new(settings.notifications)));
++        let sound_kind = Arc::new(Mutex::new(settings.sound));
++        reminders::spawn(
++            sessions.clone(),
++            Arc::new(Mutex::new(settings.notifications)),
++            sound_kind.clone(),
++        );
+ 
+         let tray = tray::create();
+ 
+@@ -68,6 +85,7 @@ impl TheraplanApp {
+         Self {
+             sessions,
+             notify_enabled: Arc::new(Mutex::new(settings.notifications)),
++            sound_kind,
+             settings,
+             tab: Tab::Calendar,
+             view_year: today.year(),
+@@ -223,10 +241,30 @@ impl TheraplanApp {
+         });
+ 
+         ui.add_space(14.0);
+-        ui.columns(2, |cols| {
+-            self.ui_month_grid(&mut cols[0]);
+-            self.ui_day_panel(&mut cols[1]);
+-        });
++
++        // Весь месяц сразу: сетка на всю ширину, панель выбранного дня — под ней.
++        let first = NaiveDate::from_ymd_opt(self.view_year, self.view_month, 1).unwrap();
++        let offset = first.weekday().num_days_from_monday() as usize;
++        let days = Self::days_in_month(self.view_year, self.view_month);
++        let rows = (offset + days as usize + 6) / 7;
++
++        // Панель дня занимает минимум ~230 точек, остальное уходит сетке.
++        let cell_h = ((ui.available_height() - 44.0 - 230.0) / rows as f32 - 5.0).clamp(56.0, 96.0);
++
++        self.ui_month_grid_full(ui, rows, cell_h);
++        ui.add_space(12.0);
++        self.ui_day_panel(ui);
++    }
++
++    /// Количество дней в месяце.
++    fn days_in_month(y: i32, m: u32) -> u32 {
++        let first = NaiveDate::from_ymd_opt(y, m, 1).unwrap();
++        let first_next = if m == 12 {
++            NaiveDate::from_ymd_opt(y + 1, 1, 1).unwrap()
++        } else {
++            NaiveDate::from_ymd_opt(y, m + 1, 1).unwrap()
++        };
++        (first_next - first).num_days() as u32
+     }
+ 
+     fn shift_month(&mut self, delta: i32) {
+@@ -243,7 +281,9 @@ impl TheraplanApp {
+         self.view_month = m as u32;
+     }
+ 
+-    fn ui_month_grid(&mut self, ui: &mut Ui) {
++    /// Сетка месяца на всю ширину: каждый день — ячейка с числом
++    /// и списком записей; «сегодня» и выбранный день выделены.
++    fn ui_month_grid_full(&mut self, ui: &mut Ui, rows: usize, cell_h: f32) {
+         use std::collections::BTreeMap;
+ 
+         let today = Local::now().date_naive();
+@@ -257,12 +297,15 @@ impl TheraplanApp {
+         let days = (first_next - first).num_days() as u32;
+         let offset = first.weekday().num_days_from_monday() as usize;
+ 
+-        let mut by_day: BTreeMap<u32, Vec<(chrono::NaiveTime, u64)>> = BTreeMap::new();
++        let mut by_day: BTreeMap<u32, Vec<(chrono::NaiveTime, String)>> = BTreeMap::new();
+         {
+             let g = self.sessions.lock().unwrap();
+             for s in g.iter() {
+                 if s.date.year() == y && s.date.month() == m {
+-                    by_day.entry(s.date.day()).or_default().push((s.start, s.id));
++                    by_day
++                        .entry(s.date.day())
++                        .or_default()
++                        .push((s.start, s.client.clone()));
+                 }
+             }
+         }
+@@ -271,59 +314,127 @@ impl TheraplanApp {
+         }
+ 
+         let selected = self.selected;
+-        let cell_w = ((ui.available_width() - 6.0 * 4.0) / 7.0).max(34.0);
++        let gap = 6.0;
++        let cell_w = ((ui.available_width() - 6.0 * gap) / 7.0).max(40.0);
++        // Примерная ёмкость ячейки для обрезки имён (11.5px шрифт, ~6.3 px на символ).
++        let max_chars = ((cell_w - 42.0) / 6.3).max(3.0) as usize;
+ 
+-        egui::Grid::new("month_grid")
+-            .spacing([4.0, 4.0])
+-            .min_col_width(cell_w)
+-            .show(ui, |ui| {
+-                for wd in WEEKDAYS {
+-                    ui.vertical_centered(|ui| {
+-                        ui.label(RichText::new(wd).size(12.0).color(MUTED));
+-                    });
+-                }
+-                ui.end_row();
++        ui.horizontal(|ui| {
++            ui.spacing_mut().item_spacing.x = gap;
++            for wd in WEEKDAYS {
++                let (rect, _) = ui.allocate_exact_size(Vec2::new(cell_w, 18.0), Sense::hover());
++                ui.painter().text(
++                    rect.center(),
++                    Align2::CENTER_CENTER,
++                    wd,
++                    egui::FontId::proportional(12.5),
++                    MUTED,
++                );
++            }
++        });
++        ui.add_space(4.0);
+ 
+-                for _ in 0..offset {
+-                    ui.allocate_space(Vec2::new(cell_w, 8.0));
+-                }
++        let mut clicked: Option<NaiveDate> = None;
++        for row in 0..rows {
++            ui.horizontal(|ui| {
++                ui.spacing_mut().item_spacing.x = gap;
++                for col in 0..7 {
++                    let idx = row * 7 + col;
++                    let date = if idx < offset || idx >= offset + days as usize {
++                        None
++                    } else {
++                        Some(first + chrono::Duration::days((idx - offset) as i64))
++                    };
+ 
+-                let mut clicked: Option<NaiveDate> = None;
+-                for day in 1..=days {
+-                    let date = NaiveDate::from_ymd_opt(y, m, day).unwrap();
+-                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(cell_w, 58.0), Sense::click());
++                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(cell_w, cell_h), Sense::click());
++                    let is_sel = date == Some(selected);
++                    let is_today = date == Some(today);
++                    let weekend = matches!(col, 5 | 6);
+ 
+-                    let is_sel = date == selected;
+-                    let is_today = date == today;
+                     let fill = if is_sel {
+                         ACCENT
++                    } else if is_today {
++                        ACCENT_SOFT
++                    } else if date.is_none() {
++                        OUTSIDE
+                     } else if resp.hovered() {
+                         SURFACE_HOVER
+                     } else {
+                         SURFACE
+                     };
+-
+                     let painter = ui.painter();
+-                    painter.rect_filled(rect, Rounding::same(10.0), fill);
+-                    let num_color = if is_sel { Color32::WHITE } else { TEXT };
+-                    painter.text(
+-                        rect.left_top() + Vec2::new(10.0, 7.0),
+-                        Align2::LEFT_TOP,
+-                        day.to_string(),
+-                        egui::FontId::proportional(14.0),
+-                        num_color,
+-                    );
++                    painter.rect_filled(rect, Rounding::same(9.0), fill);
++
++                    let stroke = if is_sel {
++                        egui::Stroke::new(2.0_f32, Color32::WHITE)
++                    } else if is_today {
++                        egui::Stroke::new(1.5_f32, ACCENT)
++                    } else {
++                        egui::Stroke::NONE
++                    };
++                    if stroke.width > 0.0 {
++                        painter.rect_stroke(rect, Rounding::same(9.0), stroke);
++                    }
++
++                    let Some(date) = date else { continue };
++                    let day = date.day();
++
+                     if is_today && !is_sel {
+-                        painter.rect_stroke(rect, Rounding::same(10.0), egui::Stroke::new(1.5_f32, ACCENT));
++                        // «Сегодня» — подсветка числом в круге на приглушённом фоне.
++                        let c = pos2(rect.left() + 15.0, rect.top() + 13.0);
++                        painter.circle_filled(c, 10.0, ACCENT);
++                        painter.text(
++                            c,
++                            Align2::CENTER_CENTER,
++                            day.to_string(),
++                            egui::FontId::proportional(12.0),
++                            Color32::WHITE,
++                        );
++                    } else {
++                        painter.text(
++                            rect.left_top() + Vec2::new(8.0, 6.0),
++                            Align2::LEFT_TOP,
++                            day.to_string(),
++                            egui::FontId::proportional(13.5),
++                            if is_sel {
++                                Color32::WHITE
++                            } else if weekend {
++                                MUTED
++                            } else {
++                                TEXT
++                            },
++                        );
+                     }
+ 
+-                    if let Some(list) = by_day.get(&(day)) {
+-                        let dots = list.len().min(3);
+-                        let dot_color = if is_sel { Color32::WHITE } else { ACCENT };
+-                        let mut x = rect.left() + 11.0;
+-                        for _ in 0..dots {
+-                            painter.circle_filled(pos2(x, rect.bottom() - 10.0), 2.6, dot_color);
+-                            x += 8.5;
++                    if let Some(list) = by_day.get(&day) {
++                        let mut yy = rect.top() + 28.0;
++                        let mut shown = 0;
++                        for (time, client) in list {
++                            if yy + 14.0 > rect.bottom() - 6.0 {
++                                let rest = list.len() - shown;
++                                painter.text(
++                                    pos2(rect.left() + 8.0, yy),
++                                    Align2::LEFT_TOP,
++                                    format!("+{rest} ещё"),
++                                    egui::FontId::proportional(10.5),
++                                    MUTED,
++                                );
++                                break;
++                            }
++                            let label = format!("{} {}", time.format("%H:%M"), truncate_str(client, max_chars));
++                            painter.text(
++                                pos2(rect.left() + 8.0, yy),
++                                Align2::LEFT_TOP,
++                                label,
++                                egui::FontId::proportional(11.5),
++                                if is_sel {
++                                    Color32::WHITE
++                                } else {
++                                    TEXT.gamma_multiply(0.85)
++                                },
++                            );
++                            yy += 14.0;
++                            shown += 1;
+                         }
+                     }
+ 
+@@ -331,12 +442,13 @@ impl TheraplanApp {
+                         clicked = Some(date);
+                     }
+                 }
+-                ui.end_row();
+-
+-                if let Some(d) = clicked {
+-                    self.selected = d;
+-                }
+             });
++            ui.add_space(5.0);
++        }
++
++        if let Some(d) = clicked {
++            self.selected = d;
++        }
+     }
+ 
+     fn ui_day_panel(&mut self, ui: &mut Ui) {
+@@ -354,24 +466,25 @@ impl TheraplanApp {
+             v
+         };
+ 
+-        ui.label(RichText::new(format!("{}", selected.format("%d.%m"))).size(19.0).strong());
+-        let rel = (selected - today).num_days();
+-        let rel_text = match rel {
+-            0 => "сегодня".to_owned(),
+-            1 => "завтра".to_owned(),
+-            n if n > 0 => format!("через {n} дн."),
+-            n => format!("{} дн. назад", -n),
+-        };
+-        ui.label(RichText::new(rel_text).size(12.0).color(MUTED));
+-        ui.add_space(10.0);
++        ui.horizontal(|ui| {
++            ui.label(RichText::new(format!("{}", selected.format("%d.%m"))).size(19.0).strong());
++            let rel = (selected - today).num_days();
++            let rel_text: String = match rel {
++                0 => "сегодня".to_owned(),
++                1 => "завтра".to_owned(),
++                n if n > 0 => format!("через {n} дн."),
++                n => format!("{} дн. назад", -n),
++            };
++            ui.label(RichText::new(rel_text).size(12.5).color(MUTED));
++        });
++        ui.add_space(8.0);
+ 
+         if day_sessions.is_empty() {
+             if primary_button(ui, "+  Записать клиента").clicked() {
+                 self.apply(Action::NewSession);
+             }
+-            ui.add_space(36.0);
++            ui.add_space(20.0);
+             ui.vertical_centered(|ui| {
+-                ui.add_space(24.0);
+                 ui.label(RichText::new("Свободный день").size(15.0).color(MUTED));
+                 ui.label(
+                     RichText::new("Сессий не запланировано")
+@@ -383,12 +496,16 @@ impl TheraplanApp {
+         }
+ 
+         let mut actions: Vec<Action> = Vec::new();
+-        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+-            for s in &day_sessions {
+-                session_card(ui, s, &mut actions);
+-                ui.add_space(4.0);
+-            }
+-        });
++        let max_h = ui.available_height().clamp(90.0, 300.0);
++        egui::ScrollArea::vertical()
++            .auto_shrink(false)
++            .max_height(max_h)
++            .show(ui, |ui| {
++                for s in &day_sessions {
++                    session_card(ui, s, &mut actions);
++                    ui.add_space(4.0);
++                }
++            });
+         for a in actions {
+             self.apply(a);
+         }
+@@ -541,6 +658,28 @@ impl TheraplanApp {
+                         *on = self.settings.notifications;
+                     }
+                 }
++                ui.add_space(6.0);
++                ui.horizontal(|ui| {
++                    ui.label("Звук напоминания:");
++                    let mut new_sound = self.settings.sound;
++                    egui::ComboBox::from_id_salt("sound_kind")
++                        .selected_text(new_sound.label())
++                        .show_ui(ui, |ui| {
++                            for k in SoundKind::all() {
++                                ui.selectable_value(&mut new_sound, k, k.label());
++                            }
++                        });
++                    if new_sound != self.settings.sound {
++                        self.settings.sound = new_sound;
++                        storage::save_settings(&self.settings);
++                        if let Ok(mut s) = self.sound_kind.lock() {
++                            *s = new_sound;
++                        }
++                    }
++                    if small_button(ui, "Прослушать").clicked() {
++                        sound::play(new_sound);
++                    }
++                });
+                 ui.label(
+                     RichText::new("Фоновый режим: окно можно закрыть — Theraplan останется в трее и напомнит о сессии.")
+                         .size(12.0)
+@@ -548,6 +687,37 @@ impl TheraplanApp {
+                 );
+             });
+ 
++        egui::Frame::none()
++            .fill(SURFACE)
++            .rounding(Rounding::same(14.0))
++            .inner_margin(egui::Margin::same(18.0))
++            .outer_margin(egui::Margin::same(14.0))
++            .show(ui, |ui| {
++                ui.label(RichText::new("Запуск").strong());
++                ui.add_space(6.0);
++                let mut wanted = self.settings.autostart;
++                if ui
++                    .checkbox(&mut wanted, "Запускать Theraplan при входе в систему")
++                    .changed()
++                {
++                    match autostart::set_enabled(wanted) {
++                        Ok(()) => {
++                            self.settings.autostart = wanted;
++                            storage::save_settings(&self.settings);
++                        }
++                        Err(e) => {
++                            // Не изменилось — оставляем прежнее значение.
++                            self.toast_err(e);
++                        }
++                    }
++                }
++                ui.label(
++                    RichText::new("Приложение будет стартовать вместе с системой и ждать напоминаний в трее.")
++                        .size(12.0)
++                        .color(MUTED),
++                );
++            });
++
+         egui::Frame::none()
+             .fill(SURFACE)
+             .rounding(Rounding::same(14.0))
+@@ -834,6 +1004,16 @@ fn sessions_text(count: usize, minutes: u32) -> String {
+     format!("{n} {plural} · {time}")
+ }
+ 
++/// Обрезать строку до N символов, добавив многоточие при усечении.
++fn truncate_str(s: &str, max: usize) -> String {
++    if s.chars().count() <= max {
++        s.to_owned()
++    } else {
++        let head: String = s.chars().take(max.saturating_sub(1)).collect();
++        format!("{head}…")
++    }
++}
++
+ fn reminder_text(min: u32) -> String {
+     if min == 0 {
+         "не напоминать".to_owned()
+diff --git a/src/autostart.rs b/src/autostart.rs
+new file mode 100644
+index 0000000..4e5ae31
+--- /dev/null
++++ b/src/autostart.rs
+@@ -0,0 +1,178 @@
++//! Управление автозапуском вместе с системой:
++//! Windows — раздел реестра HKCU\...\Run, Linux — ~/.config/autostart,
++//! macOS — LaunchAgent в ~/Library/LaunchAgents.
++
++#[cfg(target_os = "windows")]
++const RUN_VALUE: &str = "Theraplan";
++
++#[cfg(target_os = "macos")]
++const APP_ID: &str = "com.theraplan.app";
++
++pub fn set_enabled(enable: bool) -> Result<(), String> {
++    if enable {
++        add()
++    } else {
++        remove()
++    }
++}
++
++#[cfg(target_os = "windows")]
++pub fn is_enabled() -> bool {
++    use winreg::enums::{HKEY_CURRENT_USER, KEY_QUERY_VALUE};
++    use winreg::RegKey;
++
++    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
++    let Ok(run) = hkcu.open_subkey_with_flags(
++        r"Software\Microsoft\Windows\CurrentVersion\Run",
++        KEY_QUERY_VALUE,
++    ) else {
++        return false;
++    };
++    run.get_value::<String, _>(RUN_VALUE).is_ok()
++}
++
++#[cfg(target_os = "windows")]
++fn add() -> Result<(), String> {
++    use winreg::enums::{HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE};
++    use winreg::RegKey;
++
++    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
++    let run = hkcu
++        .open_subkey_with_flags(
++            r"Software\Microsoft\Windows\CurrentVersion\Run",
++            KEY_SET_VALUE | KEY_QUERY_VALUE,
++        )
++        .map_err(|e| format!("Не удалось открыть раздел автозапуска: {e}"))?;
++    let exe = std::env::current_exe()
++        .map_err(|e| format!("Не удалось определить путь к программе: {e}"))?;
++    run.set_value(RUN_VALUE, &exe.to_string_lossy().to_string())
++        .map_err(|e| format!("Не удалось включить автозапуск: {e}"))
++}
++
++#[cfg(target_os = "windows")]
++fn remove() -> Result<(), String> {
++    use winreg::enums::{HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE};
++    use winreg::RegKey;
++
++    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
++    let run = hkcu
++        .open_subkey_with_flags(
++            r"Software\Microsoft\Windows\CurrentVersion\Run",
++            KEY_SET_VALUE | KEY_QUERY_VALUE,
++        )
++        .map_err(|e| format!("Не удалось открыть раздел автозапуска: {e}"))?;
++    match run.delete_value(RUN_VALUE) {
++        Ok(()) => Ok(()),
++        Err(ref e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
++        Err(e) => Err(format!("Не удалось отключить автозапуск: {e}")),
++    }
++}
++
++#[cfg(target_os = "linux")]
++fn entry_path() -> Option<std::path::PathBuf> {
++    dirs::home_dir().map(|h| h.join(".config/autostart/theraplan.desktop"))
++}
++
++#[cfg(target_os = "linux")]
++fn exe_path() -> Result<String, String> {
++    std::env::current_exe()
++        .map(|p| p.to_string_lossy().to_string())
++        .map_err(|e| format!("Не удалось определить путь к программе: {e}"))
++}
++
++#[cfg(target_os = "linux")]
++fn add() -> Result<(), String> {
++    let Some(path) = entry_path() else {
++        return Err("Не найден домашний каталог".to_owned());
++    };
++    let dir = path.parent().unwrap_or(&path);
++    std::fs::create_dir_all(dir).map_err(|e| format!("Не удалось создать папку автозапуска: {e}"))?;
++    std::fs::write(
++        &path,
++        format!(
++            "[Desktop Entry]\n\
++             Type=Application\n\
++             Name=Theraplan\n\
++             Comment=Расписание сессий для психолога\n\
++             Exec={}\n\
++             X-GNOME-Autostart-enabled=true\n",
++            exe_path()?
++        ),
++    )
++    .map_err(|e| format!("Не удалось включить автозапуск: {e}"))
++}
++
++#[cfg(target_os = "linux")]
++fn remove() -> Result<(), String> {
++    let Some(path) = entry_path() else {
++        return Err("Не найден домашний каталог".to_owned());
++    };
++    if path.exists() {
++        std::fs::remove_file(&path)
++            .map_err(|e| format!("Не удалось отключить автозапуск: {e}"))
++    } else {
++        Ok(())
++    }
++}
++
++#[cfg(target_os = "linux")]
++pub fn is_enabled() -> bool {
++    entry_path().map(|p| p.exists()).unwrap_or(false)
++}
++
++#[cfg(target_os = "macos")]
++fn agent_path() -> Option<std::path::PathBuf> {
++    dirs::home_dir().map(|h| {
++        h.join("Library/LaunchAgents")
++            .join(format!("{APP_ID}.plist"))
++    })
++}
++
++#[cfg(target_os = "macos")]
++fn exe_path() -> Result<String, String> {
++    std::env::current_exe()
++        .map(|p| p.to_string_lossy().to_string())
++        .map_err(|e| format!("Не удалось определить путь к программе: {e}"))
++}
++
++#[cfg(target_os = "macos")]
++fn add() -> Result<(), String> {
++    let Some(path) = agent_path() else {
++        return Err("Не найден домашний каталог".to_owned());
++    };
++    std::fs::create_dir_all(path.parent().unwrap_or(&path))
++        .map_err(|e| format!("Не удалось создать папку автозапуска: {e}"))?;
++    std::fs::write(
++        &path,
++        format!(
++            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
++             <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \
++             \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
++             <plist version=\"1.0\">\n<dict>\n\
++             \x20 <key>Label</key><string>{APP_ID}</string>\n\
++             \x20 <key>ProgramArguments</key><array><string>{}</string></array>\n\
++             \x20 <key>RunAtLoad</key><true/>\n\
++             </dict>\n</plist>\n",
++            exe_path()?
++        ),
++    )
++    .map_err(|e| format!("Не удалось включить автозапуск: {e}"))
++}
++
++#[cfg(target_os = "macos")]
++fn remove() -> Result<(), String> {
++    let Some(path) = agent_path() else {
++        return Err("Не найден домашний каталог".to_owned());
++    };
++    if path.exists() {
++        std::fs::remove_file(&path)
++            .map_err(|e| format!("Не удалось отключить автозапуск: {e}"))
++    } else {
++        Ok(())
++    }
++}
++
++#[cfg(target_os = "macos")]
++pub fn is_enabled() -> bool {
++    agent_path().map(|p| p.exists()).unwrap_or(false)
++}
+diff --git a/src/main.rs b/src/main.rs
+index 1dec2a1..5f70bfc 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -1,9 +1,11 @@
+ #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+ 
+ mod app;
++mod autostart;
+ mod icon;
+ mod model;
+ mod reminders;
++mod sound;
+ mod storage;
+ mod style;
+ mod tray;
+diff --git a/src/model.rs b/src/model.rs
+index 4391af7..7ecb95b 100644
+--- a/src/model.rs
++++ b/src/model.rs
+@@ -30,6 +30,28 @@ impl SessionKind {
+     }
+ }
+ 
++/// Вариант звукового сигнала напоминания.
++#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
++#[serde(rename_all = "snake_case")]
++pub enum SoundKind {
++    Off,
++    Soft,
++    Bell,
++}
++
++impl SoundKind {
++    pub fn label(self) -> &'static str {
++        match self {
++            Self::Off => "Без звука",
++            Self::Soft => "Мягкий сигнал",
++            Self::Bell => "Звонкий сигнал",
++        }
++    }
++    pub fn all() -> [SoundKind; 3] {
++        [SoundKind::Off, SoundKind::Soft, SoundKind::Bell]
++    }
++}
++
+ #[derive(Clone, Debug, Serialize, Deserialize)]
+ pub struct Session {
+     pub id: u64,
+@@ -219,17 +241,27 @@ pub struct Settings {
+     pub default_reminder_min: u32,
+     #[serde(default = "default_true")]
+     pub notifications: bool,
++    #[serde(default = "default_sound")]
++    pub sound: SoundKind,
++    #[serde(default)]
++    pub autostart: bool,
+ }
+ 
+ fn default_true() -> bool {
+     true
+ }
+ 
++fn default_sound() -> SoundKind {
++    SoundKind::Soft
++}
++
+ impl Default for Settings {
+     fn default() -> Self {
+         Self {
+             default_reminder_min: default_reminder(),
+             notifications: true,
++            sound: default_sound(),
++            autostart: false,
+         }
+     }
+ }
+diff --git a/src/reminders.rs b/src/reminders.rs
+index 0dbf8ff..39fd4f8 100644
+--- a/src/reminders.rs
++++ b/src/reminders.rs
+@@ -3,12 +3,17 @@ use std::time::Duration;
+ 
+ use chrono::Local;
+ 
+-use crate::model::Session;
++use crate::model::{Session, SoundKind};
++use crate::sound;
+ use crate::storage;
+ 
+ /// Фоновый поток напоминаний: раз в 20 секунд проверяет записи,
+ /// у которых наступило время напоминания, и отправляет системное уведомление.
+-pub fn spawn(sessions: Arc<Mutex<Vec<Session>>>, notifications_enabled: Arc<Mutex<bool>>) {
++pub fn spawn(
++    sessions: Arc<Mutex<Vec<Session>>>,
++    notifications_enabled: Arc<Mutex<bool>>,
++    sound_kind: Arc<Mutex<SoundKind>>,
++) {
+     std::thread::spawn(move || loop {
+         std::thread::sleep(Duration::from_secs(20));
+ 
+@@ -52,6 +57,11 @@ pub fn spawn(sessions: Arc<Mutex<Vec<Session>>>, notifications_enabled: Arc<Mute
+         if to_send.is_empty() {
+             continue;
+         }
++        // Звук играет при срабатывании напоминания независимо от уведомлений:
++        // «Без звука» отключает его отдельным выбором в настройках.
++        let kind = sound_kind.lock().map(|g| *g).unwrap_or(SoundKind::Soft);
++        sound::play(kind);
++
+         let enabled = notifications_enabled.lock().map(|g| *g).unwrap_or(true);
+         if !enabled {
+             continue;
+diff --git a/src/sound.rs b/src/sound.rs
+new file mode 100644
+index 0000000..58ca925
+--- /dev/null
++++ b/src/sound.rs
+@@ -0,0 +1,124 @@
++//! Звуковые сигналы напоминаний. Два варианта:
++//! «мягкий» — два нарастающих тона, «звонкий» — настойчивый тройной сигнал.
++//! Проигрывание всегда в фоновом потоке, чтобы не тормозить интерфейс.
++
++use crate::model::SoundKind;
++
++const GAP_MS: u64 = 70;
++
++/// Проиграть сигнал в фоновом потоке (не блокирует вызывающий поток).
++pub fn play(kind: SoundKind) {
++    let tones: &[(u32, u32)] = match kind {
++        SoundKind::Off => return,
++        SoundKind::Soft => &[(660, 140), (880, 230)],
++        SoundKind::Bell => &[(1245, 90), (1245, 90), (1245, 180)],
++    };
++    std::thread::spawn(move || play_sync(tones));
++}
++
++fn play_sync(tones: &[(u32, u32)]) {
++    #[cfg(target_os = "windows")]
++    {
++        #[link(name = "kernel32")]
++        extern "system" {
++            fn Beep(freq: u32, duration_ms: u32) -> i32;
++        }
++        for &(freq, ms) in tones {
++            unsafe { Beep(freq, ms) };
++            std::thread::sleep(std::time::Duration::from_millis(GAP_MS));
++        }
++    }
++    #[cfg(not(target_os = "windows"))]
++    {
++        let wav = build_wav(tones);
++        let path = std::env::temp_dir().join("theraplan-alert.wav");
++        if std::fs::write(&path, &wav).is_err() {
++            return;
++        }
++        let players: &[&str] = if cfg!(target_os = "macos") {
++            &["afplay"]
++        } else {
++            &["paplay", "aplay", "ffplay"]
++        };
++        for player in players {
++            let ok = std::process::Command::new(player)
++                .arg(&path)
++                .stdout(std::process::Stdio::null())
++                .stderr(std::process::Stdio::null())
++                .spawn()
++                .is_ok();
++            if ok {
++                return;
++            }
++        }
++        // Плеер не нашёлся — тихо отказываемся от звука.
++        let _ = std::fs::remove_file(&path);
++    }
++}
++
++/// Синтез короткой последовательности тонов в PCM WAV (моно, 16 бит, 44.1 кГц).
++#[cfg(not(target_os = "windows"))]
++fn build_wav(tones: &[(u32, u32)]) -> Vec<u8> {
++    const SR: u32 = 44_100;
++    let mut samples: Vec<f32> = Vec::new();
++    for &(freq, ms) in tones {
++        let n = SR as usize * ms as usize / 1000;
++        let fade = (SR as usize * 5 / 1000).max(1);
++        for i in 0..n {
++            let t = i as f32 / SR as f32;
++            let mut env = 1.0_f32;
++            if i < fade {
++                env *= i as f32 / fade as f32;
++            }
++            if n - i < fade {
++                env *= (n - i) as f32 / fade as f32;
++            }
++            samples.push((t * freq as f32 * 2.0 * std::f32::consts::PI).sin() * env * 0.45);
++        }
++        let gap = SR as usize * GAP_MS as usize / 1000;
++        samples.extend(std::iter::repeat(0.0).take(gap));
++    }
++
++    let pcm: Vec<u8> = samples
++        .iter()
++        .map(|s| (*s * 32767.0) as i16)
++        .flat_map(i16::to_le_bytes)
++        .collect();
++
++    let mut out = Vec::with_capacity(44 + pcm.len());
++    out.extend_from_slice(b"RIFF");
++    out.extend_from_slice(&(36 + pcm.len() as u32).to_le_bytes());
++    out.extend_from_slice(b"WAVE");
++    out.extend_from_slice(b"fmt ");
++    out.extend_from_slice(&16_u32.to_le_bytes());
++    out.extend_from_slice(&1_u16.to_le_bytes()); // PCM
++    out.extend_from_slice(&1_u16.to_le_bytes()); // моно
++    out.extend_from_slice(&SR.to_le_bytes());
++    out.extend_from_slice(&(SR * 2).to_le_bytes());
++    out.extend_from_slice(&2_u16.to_le_bytes());
++    out.extend_from_slice(&16_u16.to_le_bytes());
++    out.extend_from_slice(b"data");
++    out.extend_from_slice(&(pcm.len() as u32).to_le_bytes());
++    out.extend_from_slice(&pcm);
++    out
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn wav_header_is_consistent() {
++        let wav = build_wav(&[(440, 100)]);
++        assert_eq!(&wav[0..4], b"RIFF");
++        assert_eq!(&wav[8..12], b"WAVE");
++        let data_len = u32::from_le_bytes([wav[40], wav[41], wav[42], wav[43]]) as usize;
++        assert_eq!(wav.len(), 44 + data_len);
++        assert!(data_len > 1000);
++    }
++
++    #[test]
++    fn play_off_is_noop() {
++        play(SoundKind::Off); // не должно паниковать
++    }
++}
+diff --git a/src/style.rs b/src/style.rs
+index 44f5e8d..a0bb49a 100644
+--- a/src/style.rs
++++ b/src/style.rs
+@@ -4,6 +4,8 @@ pub const BG: Color32 = Color32::from_rgb(15, 17, 22);
+ pub const PANEL: Color32 = Color32::from_rgb(23, 26, 33);
+ pub const SURFACE: Color32 = Color32::from_rgb(30, 34, 43);
+ pub const SURFACE_HOVER: Color32 = Color32::from_rgb(38, 43, 54);
++/// Ячейки сетки за пределами месяца: чуть темнее SURFACE, светлее BG.
++pub const OUTSIDE: Color32 = Color32::from_rgb(20, 23, 29);
+ pub const ACCENT: Color32 = Color32::from_rgb(139, 124, 246);
+ pub const ACCENT_SOFT: Color32 = Color32::from_rgb(64, 60, 108);
+ pub const TEXT: Color32 = Color32::from_rgb(230, 233, 240);

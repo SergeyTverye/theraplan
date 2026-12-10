@@ -5,10 +5,14 @@ use std::time::{Duration, Instant};
 use chrono::{Datelike, Local, NaiveDate};
 use eframe::egui::{self, pos2, Align, Align2, Color32, Layout, RichText, Rounding, Sense, Ui, Vec2};
 
-use crate::model::{Draft, Session, SessionKind, Settings, DURATIONS, REMINDER_OPTIONS};
+use crate::model::{
+    Draft, Session, SessionKind, Settings, SoundKind, DURATIONS, REMINDER_OPTIONS,
+};
 use crate::tray;
 
+use crate::autostart;
 use crate::reminders;
+use crate::sound;
 use crate::storage;
 use crate::style::*;
 
@@ -40,6 +44,7 @@ enum Action {
 pub struct TheraplanApp {
     sessions: Arc<Mutex<Vec<Session>>>,
     notify_enabled: Arc<Mutex<bool>>,
+    sound_kind: Arc<Mutex<SoundKind>>,
     settings: Settings,
     tab: Tab,
     view_year: i32,
@@ -58,9 +63,21 @@ impl TheraplanApp {
         let sessions = storage::load_sessions();
         let next_id = sessions.iter().map(|s| s.id).max().unwrap_or(0) + 1;
         let sessions = Arc::new(Mutex::new(sessions));
-        let settings = storage::load_settings();
+        let mut settings = storage::load_settings();
+        // Синхронизируем флажок автозапуска с реальным состоянием системы:
+        // если пункт автозапуска кто-то удалил, отражаем это в настройках.
+        let actual = autostart::is_enabled();
+        if actual != settings.autostart {
+            settings.autostart = actual;
+            storage::save_settings(&settings);
+        }
 
-        reminders::spawn(sessions.clone(), Arc::new(Mutex::new(settings.notifications)));
+        let sound_kind = Arc::new(Mutex::new(settings.sound));
+        reminders::spawn(
+            sessions.clone(),
+            Arc::new(Mutex::new(settings.notifications)),
+            sound_kind.clone(),
+        );
 
         let tray = tray::create();
 
@@ -68,6 +85,7 @@ impl TheraplanApp {
         Self {
             sessions,
             notify_enabled: Arc::new(Mutex::new(settings.notifications)),
+            sound_kind,
             settings,
             tab: Tab::Calendar,
             view_year: today.year(),
@@ -223,10 +241,30 @@ impl TheraplanApp {
         });
 
         ui.add_space(14.0);
-        ui.columns(2, |cols| {
-            self.ui_month_grid(&mut cols[0]);
-            self.ui_day_panel(&mut cols[1]);
-        });
+
+        // Весь месяц сразу: сетка на всю ширину, панель выбранного дня — под ней.
+        let first = NaiveDate::from_ymd_opt(self.view_year, self.view_month, 1).unwrap();
+        let offset = first.weekday().num_days_from_monday() as usize;
+        let days = Self::days_in_month(self.view_year, self.view_month);
+        let rows = (offset + days as usize + 6) / 7;
+
+        // Панель дня занимает минимум ~230 точек, остальное уходит сетке.
+        let cell_h = ((ui.available_height() - 44.0 - 230.0) / rows as f32 - 5.0).clamp(56.0, 96.0);
+
+        self.ui_month_grid_full(ui, rows, cell_h);
+        ui.add_space(12.0);
+        self.ui_day_panel(ui);
+    }
+
+    /// Количество дней в месяце.
+    fn days_in_month(y: i32, m: u32) -> u32 {
+        let first = NaiveDate::from_ymd_opt(y, m, 1).unwrap();
+        let first_next = if m == 12 {
+            NaiveDate::from_ymd_opt(y + 1, 1, 1).unwrap()
+        } else {
+            NaiveDate::from_ymd_opt(y, m + 1, 1).unwrap()
+        };
+        (first_next - first).num_days() as u32
     }
 
     fn shift_month(&mut self, delta: i32) {
@@ -243,7 +281,9 @@ impl TheraplanApp {
         self.view_month = m as u32;
     }
 
-    fn ui_month_grid(&mut self, ui: &mut Ui) {
+    /// Сетка месяца на всю ширину: каждый день — ячейка с числом
+    /// и списком записей; «сегодня» и выбранный день выделены.
+    fn ui_month_grid_full(&mut self, ui: &mut Ui, rows: usize, cell_h: f32) {
         use std::collections::BTreeMap;
 
         let today = Local::now().date_naive();
@@ -257,12 +297,15 @@ impl TheraplanApp {
         let days = (first_next - first).num_days() as u32;
         let offset = first.weekday().num_days_from_monday() as usize;
 
-        let mut by_day: BTreeMap<u32, Vec<(chrono::NaiveTime, u64)>> = BTreeMap::new();
+        let mut by_day: BTreeMap<u32, Vec<(chrono::NaiveTime, String)>> = BTreeMap::new();
         {
             let g = self.sessions.lock().unwrap();
             for s in g.iter() {
                 if s.date.year() == y && s.date.month() == m {
-                    by_day.entry(s.date.day()).or_default().push((s.start, s.id));
+                    by_day
+                        .entry(s.date.day())
+                        .or_default()
+                        .push((s.start, s.client.clone()));
                 }
             }
         }
@@ -271,59 +314,127 @@ impl TheraplanApp {
         }
 
         let selected = self.selected;
-        let cell_w = ((ui.available_width() - 6.0 * 4.0) / 7.0).max(34.0);
+        let gap = 6.0;
+        let cell_w = ((ui.available_width() - 6.0 * gap) / 7.0).max(40.0);
+        // Примерная ёмкость ячейки для обрезки имён (11.5px шрифт, ~6.3 px на символ).
+        let max_chars = ((cell_w - 42.0) / 6.3).max(3.0) as usize;
 
-        egui::Grid::new("month_grid")
-            .spacing([4.0, 4.0])
-            .min_col_width(cell_w)
-            .show(ui, |ui| {
-                for wd in WEEKDAYS {
-                    ui.vertical_centered(|ui| {
-                        ui.label(RichText::new(wd).size(12.0).color(MUTED));
-                    });
-                }
-                ui.end_row();
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for wd in WEEKDAYS {
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(cell_w, 18.0), Sense::hover());
+                ui.painter().text(
+                    rect.center(),
+                    Align2::CENTER_CENTER,
+                    wd,
+                    egui::FontId::proportional(12.5),
+                    MUTED,
+                );
+            }
+        });
+        ui.add_space(4.0);
 
-                for _ in 0..offset {
-                    ui.allocate_space(Vec2::new(cell_w, 8.0));
-                }
+        let mut clicked: Option<NaiveDate> = None;
+        for row in 0..rows {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for col in 0..7 {
+                    let idx = row * 7 + col;
+                    let date = if idx < offset || idx >= offset + days as usize {
+                        None
+                    } else {
+                        Some(first + chrono::Duration::days((idx - offset) as i64))
+                    };
 
-                let mut clicked: Option<NaiveDate> = None;
-                for day in 1..=days {
-                    let date = NaiveDate::from_ymd_opt(y, m, day).unwrap();
-                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(cell_w, 58.0), Sense::click());
+                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(cell_w, cell_h), Sense::click());
+                    let is_sel = date == Some(selected);
+                    let is_today = date == Some(today);
+                    let weekend = matches!(col, 5 | 6);
 
-                    let is_sel = date == selected;
-                    let is_today = date == today;
                     let fill = if is_sel {
                         ACCENT
+                    } else if is_today {
+                        ACCENT_SOFT
+                    } else if date.is_none() {
+                        OUTSIDE
                     } else if resp.hovered() {
                         SURFACE_HOVER
                     } else {
                         SURFACE
                     };
-
                     let painter = ui.painter();
-                    painter.rect_filled(rect, Rounding::same(10.0), fill);
-                    let num_color = if is_sel { Color32::WHITE } else { TEXT };
-                    painter.text(
-                        rect.left_top() + Vec2::new(10.0, 7.0),
-                        Align2::LEFT_TOP,
-                        day.to_string(),
-                        egui::FontId::proportional(14.0),
-                        num_color,
-                    );
-                    if is_today && !is_sel {
-                        painter.rect_stroke(rect, Rounding::same(10.0), egui::Stroke::new(1.5_f32, ACCENT));
+                    painter.rect_filled(rect, Rounding::same(9.0), fill);
+
+                    let stroke = if is_sel {
+                        egui::Stroke::new(2.0_f32, Color32::WHITE)
+                    } else if is_today {
+                        egui::Stroke::new(1.5_f32, ACCENT)
+                    } else {
+                        egui::Stroke::NONE
+                    };
+                    if stroke.width > 0.0 {
+                        painter.rect_stroke(rect, Rounding::same(9.0), stroke);
                     }
 
-                    if let Some(list) = by_day.get(&(day)) {
-                        let dots = list.len().min(3);
-                        let dot_color = if is_sel { Color32::WHITE } else { ACCENT };
-                        let mut x = rect.left() + 11.0;
-                        for _ in 0..dots {
-                            painter.circle_filled(pos2(x, rect.bottom() - 10.0), 2.6, dot_color);
-                            x += 8.5;
+                    let Some(date) = date else { continue };
+                    let day = date.day();
+
+                    if is_today && !is_sel {
+                        // «Сегодня» — подсветка числом в круге на приглушённом фоне.
+                        let c = pos2(rect.left() + 15.0, rect.top() + 13.0);
+                        painter.circle_filled(c, 10.0, ACCENT);
+                        painter.text(
+                            c,
+                            Align2::CENTER_CENTER,
+                            day.to_string(),
+                            egui::FontId::proportional(12.0),
+                            Color32::WHITE,
+                        );
+                    } else {
+                        painter.text(
+                            rect.left_top() + Vec2::new(8.0, 6.0),
+                            Align2::LEFT_TOP,
+                            day.to_string(),
+                            egui::FontId::proportional(13.5),
+                            if is_sel {
+                                Color32::WHITE
+                            } else if weekend {
+                                MUTED
+                            } else {
+                                TEXT
+                            },
+                        );
+                    }
+
+                    if let Some(list) = by_day.get(&day) {
+                        let mut yy = rect.top() + 28.0;
+                        let mut shown = 0;
+                        for (time, client) in list {
+                            if yy + 14.0 > rect.bottom() - 6.0 {
+                                let rest = list.len() - shown;
+                                painter.text(
+                                    pos2(rect.left() + 8.0, yy),
+                                    Align2::LEFT_TOP,
+                                    format!("+{rest} ещё"),
+                                    egui::FontId::proportional(10.5),
+                                    MUTED,
+                                );
+                                break;
+                            }
+                            let label = format!("{} {}", time.format("%H:%M"), truncate_str(client, max_chars));
+                            painter.text(
+                                pos2(rect.left() + 8.0, yy),
+                                Align2::LEFT_TOP,
+                                label,
+                                egui::FontId::proportional(11.5),
+                                if is_sel {
+                                    Color32::WHITE
+                                } else {
+                                    TEXT.gamma_multiply(0.85)
+                                },
+                            );
+                            yy += 14.0;
+                            shown += 1;
                         }
                     }
 
@@ -331,12 +442,13 @@ impl TheraplanApp {
                         clicked = Some(date);
                     }
                 }
-                ui.end_row();
-
-                if let Some(d) = clicked {
-                    self.selected = d;
-                }
             });
+            ui.add_space(5.0);
+        }
+
+        if let Some(d) = clicked {
+            self.selected = d;
+        }
     }
 
     fn ui_day_panel(&mut self, ui: &mut Ui) {
@@ -354,24 +466,25 @@ impl TheraplanApp {
             v
         };
 
-        ui.label(RichText::new(format!("{}", selected.format("%d.%m"))).size(19.0).strong());
-        let rel = (selected - today).num_days();
-        let rel_text = match rel {
-            0 => "сегодня".to_owned(),
-            1 => "завтра".to_owned(),
-            n if n > 0 => format!("через {n} дн."),
-            n => format!("{} дн. назад", -n),
-        };
-        ui.label(RichText::new(rel_text).size(12.0).color(MUTED));
-        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(format!("{}", selected.format("%d.%m"))).size(19.0).strong());
+            let rel = (selected - today).num_days();
+            let rel_text: String = match rel {
+                0 => "сегодня".to_owned(),
+                1 => "завтра".to_owned(),
+                n if n > 0 => format!("через {n} дн."),
+                n => format!("{} дн. назад", -n),
+            };
+            ui.label(RichText::new(rel_text).size(12.5).color(MUTED));
+        });
+        ui.add_space(8.0);
 
         if day_sessions.is_empty() {
             if primary_button(ui, "+  Записать клиента").clicked() {
                 self.apply(Action::NewSession);
             }
-            ui.add_space(36.0);
+            ui.add_space(20.0);
             ui.vertical_centered(|ui| {
-                ui.add_space(24.0);
                 ui.label(RichText::new("Свободный день").size(15.0).color(MUTED));
                 ui.label(
                     RichText::new("Сессий не запланировано")
@@ -383,12 +496,16 @@ impl TheraplanApp {
         }
 
         let mut actions: Vec<Action> = Vec::new();
-        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            for s in &day_sessions {
-                session_card(ui, s, &mut actions);
-                ui.add_space(4.0);
-            }
-        });
+        let max_h = ui.available_height().clamp(90.0, 300.0);
+        egui::ScrollArea::vertical()
+            .auto_shrink(false)
+            .max_height(max_h)
+            .show(ui, |ui| {
+                for s in &day_sessions {
+                    session_card(ui, s, &mut actions);
+                    ui.add_space(4.0);
+                }
+            });
         for a in actions {
             self.apply(a);
         }
@@ -541,8 +658,61 @@ impl TheraplanApp {
                         *on = self.settings.notifications;
                     }
                 }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label("Звук напоминания:");
+                    let mut new_sound = self.settings.sound;
+                    egui::ComboBox::from_id_salt("sound_kind")
+                        .selected_text(new_sound.label())
+                        .show_ui(ui, |ui| {
+                            for k in SoundKind::all() {
+                                ui.selectable_value(&mut new_sound, k, k.label());
+                            }
+                        });
+                    if new_sound != self.settings.sound {
+                        self.settings.sound = new_sound;
+                        storage::save_settings(&self.settings);
+                        if let Ok(mut s) = self.sound_kind.lock() {
+                            *s = new_sound;
+                        }
+                    }
+                    if small_button(ui, "Прослушать").clicked() {
+                        sound::play(new_sound);
+                    }
+                });
                 ui.label(
                     RichText::new("Фоновый режим: окно можно закрыть — Theraplan останется в трее и напомнит о сессии.")
+                        .size(12.0)
+                        .color(MUTED),
+                );
+            });
+
+        egui::Frame::none()
+            .fill(SURFACE)
+            .rounding(Rounding::same(14.0))
+            .inner_margin(egui::Margin::same(18.0))
+            .outer_margin(egui::Margin::same(14.0))
+            .show(ui, |ui| {
+                ui.label(RichText::new("Запуск").strong());
+                ui.add_space(6.0);
+                let mut wanted = self.settings.autostart;
+                if ui
+                    .checkbox(&mut wanted, "Запускать Theraplan при входе в систему")
+                    .changed()
+                {
+                    match autostart::set_enabled(wanted) {
+                        Ok(()) => {
+                            self.settings.autostart = wanted;
+                            storage::save_settings(&self.settings);
+                        }
+                        Err(e) => {
+                            // Не изменилось — оставляем прежнее значение.
+                            self.toast_err(e);
+                        }
+                    }
+                }
+                ui.label(
+                    RichText::new("Приложение будет стартовать вместе с системой и ждать напоминаний в трее.")
                         .size(12.0)
                         .color(MUTED),
                 );
@@ -832,6 +1002,16 @@ fn sessions_text(count: usize, minutes: u32) -> String {
         "сессий"
     };
     format!("{n} {plural} · {time}")
+}
+
+/// Обрезать строку до N символов, добавив многоточие при усечении.
+fn truncate_str(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_owned()
+    } else {
+        let head: String = s.chars().take(max.saturating_sub(1)).collect();
+        format!("{head}…")
+    }
 }
 
 fn reminder_text(min: u32) -> String {

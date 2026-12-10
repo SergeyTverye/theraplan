@@ -1,9 +1,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod autostart;
 mod icon;
 mod model;
 mod reminders;
+mod sound;
 mod storage;
 mod style;
 mod tray;

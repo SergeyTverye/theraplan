@@ -3,12 +3,17 @@ use std::time::Duration;
 
 use chrono::Local;
 
-use crate::model::Session;
+use crate::model::{Session, SoundKind};
+use crate::sound;
 use crate::storage;
 
 /// Фоновый поток напоминаний: раз в 20 секунд проверяет записи,
 /// у которых наступило время напоминания, и отправляет системное уведомление.
-pub fn spawn(sessions: Arc<Mutex<Vec<Session>>>, notifications_enabled: Arc<Mutex<bool>>) {
+pub fn spawn(
+    sessions: Arc<Mutex<Vec<Session>>>,
+    notifications_enabled: Arc<Mutex<bool>>,
+    sound_kind: Arc<Mutex<SoundKind>>,
+) {
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_secs(20));
 
@@ -52,6 +57,11 @@ pub fn spawn(sessions: Arc<Mutex<Vec<Session>>>, notifications_enabled: Arc<Mute
         if to_send.is_empty() {
             continue;
         }
+        // Звук играет при срабатывании напоминания независимо от уведомлений:
+        // «Без звука» отключает его отдельным выбором в настройках.
+        let kind = sound_kind.lock().map(|g| *g).unwrap_or(SoundKind::Soft);
+        sound::play(kind);
+
         let enabled = notifications_enabled.lock().map(|g| *g).unwrap_or(true);
         if !enabled {
             continue;
