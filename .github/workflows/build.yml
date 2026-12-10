@@ -23,7 +23,15 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: cargo check
         run: cargo check
-      - name: cargo build --release
+      - name: cargo build --release (Linux/macOS, LTO off)
+        if: runner.os != 'Windows'
+        env:
+          # thin-LTO на этапе линковки не влезает в 7 ГБ памяти Linux/macOS-раннеров:
+          # сборка падает (OOM) после успешного cargo check. Для этих платформ LTO отключаем.
+          CARGO_PROFILE_RELEASE_LTO: "off"
+        run: cargo build --release
+      - name: cargo build --release (Windows)
+        if: runner.os == 'Windows'
         run: cargo build --release
 
       - name: Package (Windows, portable)
@@ -77,4 +85,3 @@ jobs:
           generate_release_notes: true
           files: |
             dist/*.zip
-          
