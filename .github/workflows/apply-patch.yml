@@ -3,6 +3,7 @@ on:
   workflow_dispatch:
 permissions:
   contents: write
+  workflows: write
 jobs:
   apply:
     runs-on: ubuntu-latest
@@ -23,7 +24,7 @@ jobs:
               break
             fi
           done
-          if [ "$ok" -ne 1 ]; then echo "PATCH DOWNLOAD FAILED"; exit 1; fi
+          [ $ok = 1 ] || { echo "ERROR: could not download valid patch"; exit 1; }
           git apply /tmp/p.diff
           git config user.name "theraplan-bot"
           git config user.email "actions@users.noreply.github.com"
