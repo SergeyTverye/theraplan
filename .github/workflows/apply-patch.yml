@@ -27,7 +27,6 @@ jobs:
           git apply /tmp/p.diff
           git config user.name "theraplan-bot"
           git config user.email "actions@users.noreply.github.com"
-          rm -f .github/workflows/apply-patch.yml
           git add -A
           git commit -m "v1.1.0: month grid calendar, autostart, sounds, Windows installer"
           git push
