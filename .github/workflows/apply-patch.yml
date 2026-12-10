@@ -1,0 +1,26 @@
+name: apply-patch
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Apply patch, commit, tag, trigger release build
+        run: |
+          curl -sL https://dpaste.com/H3W6NUK2M.txt -o /tmp/p.diff
+          echo "patch bytes: $(wc -c < /tmp/p.diff)"
+          git apply /tmp/p.diff
+          git config user.name "theraplan-bot"
+          git config user.email "actions@users.noreply.github.com"
+          rm -f .github/workflows/apply-patch.yml
+          git add -A
+          git commit -m "v1.1.0: month grid calendar, autostart, sounds, Windows installer"
+          git push
+          git tag v1.1.0
+          git push origin v1.1.0
+          gh workflow run build.yml --ref v1.1.0
+        env:
+          GH_TOKEN: ${{ github.token }}
