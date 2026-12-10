@@ -24,8 +24,9 @@ cargo build --release
 ### Системные зависимости
 
 - **Windows / macOS** — ничего дополнительно не нужно.
-- **Linux (сборка)** — `libdbus-1-dev`, `libgtk-3-dev` и `libayatana-appindicator3-dev`
-  (в Debian/Ubuntu; в Arch — `gtk3`, `libayatana-appindicator`, `dbus`).
+- **Linux (сборка)** — `libdbus-1-dev`, `libgtk-3-dev`, `libayatana-appindicator3-dev`
+  и `libxdo-dev` (в Debian/Ubuntu; в Arch — `gtk3`, `libayatana-appindicator`,
+  `dbus`, `xdotool`).
 - **Linux (запуск)** — в большинстве десктоп-окружений всё уже есть;
   значок в трее работает по протоколу SNI/KStatusNotifier (KDE, GNOME с расширением AppIndicator и т.п.).
 
