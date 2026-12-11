@@ -53,11 +53,10 @@ pub struct TheraplanApp {
     selected: NaiveDate,
     draft: Option<Draft>,
     cmd_rx: Receiver<TrayCmd>,
-    cmd_tx: Option<Sender<TrayCmd>>,
     tray_ctl: Option<Sender<TrayMsg>>,
     reported_window: bool,
-    pending_quit: bool,
-    quit_sent: bool,
+    hidden: bool,
+    quitting: bool,
     toast: Option<(String, Option<Color32>, Instant)>,
     next_id: u64,
 }
@@ -72,23 +71,8 @@ struct Shared {
 
 static SHARED: OnceLock<Shared> = OnceLock::new();
 
-/// Состояние интерфейса на время, пока окно закрыто.
-struct UiState {
-    tab: Tab,
-    view_year: i32,
-    view_month: u32,
-    selected: NaiveDate,
-    draft: Option<Draft>,
-}
-
-static UI_STATE: Mutex<Option<UiState>> = Mutex::new(None);
-
 impl TheraplanApp {
-    pub fn new(
-        cmd_rx: Receiver<TrayCmd>,
-        cmd_tx: Option<Sender<TrayCmd>>,
-        tray_ctl: Option<Sender<TrayMsg>>,
-    ) -> Self {
+    pub fn new(cmd_rx: Receiver<TrayCmd>, tray_ctl: Option<Sender<TrayMsg>>) -> Self {
         let sessions_v = storage::load_sessions();
         let next_id = sessions_v.iter().map(|s| s.id).max().unwrap_or(0) + 1;
         let mut settings = storage::load_settings();
@@ -120,7 +104,7 @@ impl TheraplanApp {
         }
 
         let today = Local::now().date_naive();
-        let mut app = Self {
+        let app = Self {
             sessions: shared.sessions.clone(),
             notify_enabled: shared.notify_enabled.clone(),
             sound_kind: shared.sound_kind.clone(),
@@ -131,24 +115,13 @@ impl TheraplanApp {
             selected: today,
             draft: None,
             cmd_rx,
-            cmd_tx,
             tray_ctl,
             reported_window: false,
-            pending_quit: false,
-            quit_sent: false,
+            hidden: false,
+            quitting: false,
             toast: None,
             next_id,
         };
-        // Восстанавливаем интерфейс после повторного открытия окна.
-        if let Ok(mut st) = UI_STATE.lock() {
-            if let Some(prev) = st.take() {
-                app.tab = prev.tab;
-                app.view_year = prev.view_year;
-                app.view_month = prev.view_month;
-                app.selected = prev.selected;
-                app.draft = prev.draft;
-            }
-        }
         app
     }
 
@@ -160,18 +133,6 @@ impl TheraplanApp {
         self.toast = Some((msg.into(), Some(RED), Instant::now()));
     }
 
-    fn stash_ui(&self) {
-        let st = UiState {
-            tab: self.tab,
-            view_year: self.view_year,
-            view_month: self.view_month,
-            selected: self.selected,
-            draft: self.draft.clone(),
-        };
-        if let Ok(mut g) = UI_STATE.lock() {
-            *g = Some(st);
-        }
-    }
 }
 
 impl eframe::App for TheraplanApp {
@@ -204,31 +165,20 @@ impl eframe::App for TheraplanApp {
         // Команды трея, пока окно живо.
         while let Ok(cmd) = self.cmd_rx.try_recv() {
             match cmd {
-                TrayCmd::Show => {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                }
-                TrayCmd::Quit => {
-                    if !self.pending_quit {
-                        self.pending_quit = true;
-                        // Копия команды для главного цикла: после закрытия окна
-                        // приложение должно завершиться, а не ждать нового Show.
-                        if let Some(tx) = &self.cmd_tx {
-                            let _ = tx.send(TrayCmd::Quit);
-                        }
-                    }
-                }
+                // Окно показано заново — крестик снова будет прятать его в трей.
+                TrayCmd::Show => self.hidden = false,
+                TrayCmd::Quit => self.quitting = true,
             }
         }
 
-        // Крестик теперь действительно закрывает окно; приложение остаётся в трее.
-        if ctx.input(|i| i.viewport().close_requested()) && !self.pending_quit {
-            self.pending_quit = true;
-        }
-        if self.pending_quit && !self.quit_sent {
-            self.quit_sent = true;
-            storage::save_sessions(&self.sessions.lock().unwrap());
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        // Крестик прячет окно в трей; приложение продолжает работать в фоне
+        // (значок трея, напоминания). Полный выход — «Выход» в меню значка.
+        if ctx.input(|i| i.viewport().close_requested()) && !self.hidden && !self.quitting {
+            self.hidden = true;
+            if self.tray_ctl.is_some() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            }
         }
 
         if let Some((_, _, at)) = &self.toast {
@@ -253,13 +203,6 @@ impl eframe::App for TheraplanApp {
 
         self.draft_window(ctx);
         self.toast_bar(ctx);
-    }
-}
-
-impl Drop for TheraplanApp {
-    fn drop(&mut self) {
-        self.stash_ui();
-        let _ = self.tray_ctl.as_ref().map(|tx| tx.send(TrayMsg::WindowGone));
     }
 }
 
