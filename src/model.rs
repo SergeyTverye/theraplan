@@ -94,6 +94,7 @@ impl Session {
 }
 
 /// Черновик формы добавления/редактирования записи.
+#[derive(Clone)]
 pub struct Draft {
     pub editing_id: Option<u64>,
     pub client: String,

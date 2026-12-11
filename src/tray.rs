@@ -1,28 +1,31 @@
-use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
-
+use crossbeam_channel::{Receiver, Sender, unbounded};
 use eframe::egui;
 
-/// Значок в трее: левый клик показывает окно, правый открывает меню
-/// («Показать окно» / «Выход»).
-///
-/// События трея читаются в фоновом потоке: когда окно скрыто,
-/// egui не вызывает update(), и опрашивать очередь в update() нельзя —
-/// события копились бы и никогда не обрабатывались. Поток держит клон
-/// контекста egui и будит event loop при каждом событии, поэтому и меню,
-/// и клик по иконке работают и при скрытом окне.
+/// Команда из треда трея к приложению и главному циклу.
+pub enum TrayCmd {
+    Show,
+    Quit,
+}
 
-#[cfg(feature = "tray")]
-use std::sync::atomic::Ordering;
+/// Сообщение окна треду трея.
+pub enum TrayMsg {
+    /// Окно живо: тред получает свежий контекст egui и (на Windows) hwnd.
+    WindowUp { ctx: egui::Context, hwnd: Option<isize> },
+    /// Окно закрыто — хендлы больше не действительны.
+    WindowGone,
+}
 
-#[cfg(feature = "tray")]
-pub struct Tray {
+/// Значок трея живёт вне окна: окно можно закрывать и открывать заново,
+/// а иконка и тред событий сохраняются между пересозданиями окна.
+pub struct TrayHandle {
+    #[cfg(feature = "tray")]
     _tray: tray_icon::TrayIcon,
+    #[cfg(feature = "tray")]
     _thread: std::thread::JoinHandle<()>,
 }
 
 #[cfg(feature = "tray")]
-pub fn create(ctx: egui::Context, quit_flag: Arc<AtomicBool>) -> Option<Tray> {
+pub fn create() -> Option<(TrayHandle, Receiver<TrayCmd>, Sender<TrayCmd>, Sender<TrayMsg>)> {
     let menu = tray_icon::menu::Menu::new();
     let show_item = tray_icon::menu::MenuItem::with_id("show", "Показать окно", true, None);
     let quit_item = tray_icon::menu::MenuItem::with_id("quit", "Выход", true, None);
@@ -42,55 +45,136 @@ pub fn create(ctx: egui::Context, quit_flag: Arc<AtomicBool>) -> Option<Tray> {
         .build()
         .ok()?;
 
+    let (cmd_tx, cmd_rx) = unbounded::<TrayCmd>();
+    let (msg_tx, msg_rx) = unbounded::<TrayMsg>();
     let menu_rx = tray_icon::menu::MenuEvent::receiver().clone();
     let icon_rx = tray_icon::TrayIconEvent::receiver().clone();
-    let quit_flag = quit_flag.clone();
+    let cmd_tx_out = cmd_tx.clone();
+
     let thread = std::thread::Builder::new()
         .name("tray-events".into())
-        .spawn(move || loop {
-            // События меню.
-            while let Ok(event) = menu_rx.try_recv() {
-                match event.id.0.as_str() {
-                    "show" => show_main_window(&ctx),
-                    "quit" => {
-                        quit_flag.store(true, Ordering::SeqCst);
-                        ctx.request_repaint();
+        .spawn(move || {
+            let mut state = TrayState { ctx: None, hwnd: None };
+            loop {
+                // Окно сообщило о себе или закрылось.
+                while let Ok(msg) = msg_rx.try_recv() {
+                    match msg {
+                        TrayMsg::WindowUp { ctx, hwnd } => {
+                            state.ctx = Some(ctx);
+                            state.hwnd = hwnd;
+                        }
+                        TrayMsg::WindowGone => {
+                            state.ctx = None;
+                            state.hwnd = None;
+                        }
                     }
-                    _ => {}
                 }
-            }
-            // Клик и двойной клик по самой иконке — тоже показать окно.
-            while let Ok(ev) = icon_rx.try_recv() {
-                if matches!(
-                    ev,
-                    tray_icon::TrayIconEvent::Click { .. }
-                        | tray_icon::TrayIconEvent::DoubleClick { .. }
-                ) {
-                    show_main_window(&ctx);
+                // События меню.
+                while let Ok(event) = menu_rx.try_recv() {
+                    match event.id.0.as_str() {
+                        "show" => {
+                            state.wake();
+                            let _ = cmd_tx.send(TrayCmd::Show);
+                        }
+                        "quit" => {
+                            let _ = cmd_tx.send(TrayCmd::Quit);
+                        }
+                        _ => {}
+                    }
                 }
+                // Клик и двойной клик по самой иконке — тоже показать окно.
+                while let Ok(ev) = icon_rx.try_recv() {
+                    if matches!(
+                        ev,
+                        tray_icon::TrayIconEvent::Click { .. }
+                            | tray_icon::TrayIconEvent::DoubleClick { .. }
+                    ) {
+                        state.wake();
+                        let _ = cmd_tx.send(TrayCmd::Show);
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
             }
-            std::thread::sleep(std::time::Duration::from_millis(100));
         })
         .ok()?;
 
-    Some(Tray { _tray: tray, _thread: thread })
+    Some((
+        TrayHandle { _tray: tray, _thread: thread },
+        cmd_rx,
+        cmd_tx_out,
+        msg_tx,
+    ))
 }
 
 #[cfg(feature = "tray")]
-fn show_main_window(ctx: &egui::Context) {
-    // Порядок важен: сначала снять свернутость, потом показать и забрать фокус.
-    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-    // Окно скрыто — egui спит; без будильки команды не выполнятся.
-    ctx.request_repaint();
+struct TrayState {
+    ctx: Option<egui::Context>,
+    #[allow(dead_code)]
+    hwnd: Option<isize>,
 }
 
-// Без фичи `tray` — стаб, приложение работает в обычном оконном режиме.
-#[cfg(not(feature = "tray"))]
-pub struct Tray;
+#[cfg(feature = "tray")]
+impl TrayState {
+    /// Будит живое окно: на Windows — напрямую через WinAPI, на остальных
+    /// платформах — командами egui. Возвращает false, если окна нет:
+    /// тогда команда уходит в канал к главному циклу (самокоррекция).
+    fn wake(&self) -> bool {
+        #[cfg(windows)]
+        {
+            if let Some(hwnd) = self.hwnd {
+                if unsafe { win::IsWindow(hwnd) } != 0 {
+                    if unsafe { win::IsIconic(hwnd) } != 0 {
+                        unsafe {
+                            win::ShowWindow(hwnd, win::SW_RESTORE);
+                        }
+                    } else if unsafe { win::IsWindowVisible(hwnd) } == 0 {
+                        unsafe {
+                            win::ShowWindow(hwnd, win::SW_SHOW);
+                        }
+                    }
+                    unsafe {
+                        win::SetForegroundWindow(hwnd);
+                    }
+                    // Инициируем перерисовку, чтобы egui отработал команды.
+                    unsafe {
+                        win::InvalidateRect(0, std::ptr::null(), 1);
+                    }
+                    return true;
+                }
+                // Хендл мёртв: окно закрыто.
+                return false;
+            }
+            // Хендла ещё нет — пробуем через контекст egui.
+        }
+        if let Some(ctx) = &self.ctx {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            ctx.request_repaint();
+            return true;
+        }
+        false
+    }
+}
 
+// Прямые объявления WinAPI: без новых зависимостей.
+#[cfg(windows)]
+mod win {
+    #[link(name = "user32")]
+    extern "system" {
+        pub fn IsWindow(hwnd: isize) -> i32;
+        pub fn IsIconic(hwnd: isize) -> i32;
+        pub fn IsWindowVisible(hwnd: isize) -> i32;
+        pub fn ShowWindow(hwnd: isize, cmd: i32) -> i32;
+        pub fn SetForegroundWindow(hwnd: isize) -> i32;
+        pub fn InvalidateRect(hwnd: isize, rect: *const core::ffi::c_void, erase: i32) -> i32;
+    }
+    pub const SW_RESTORE: i32 = 9;
+    pub const SW_SHOW: i32 = 5;
+}
+
+// Без фичи `tray` — стаб: иконки нет, main работает с заглушкой каналов.
 #[cfg(not(feature = "tray"))]
-pub fn create(_ctx: egui::Context, _quit_flag: Arc<AtomicBool>) -> Option<Tray> {
+pub fn create() -> Option<(TrayHandle, Receiver<TrayCmd>, Sender<TrayCmd>, Sender<TrayMsg>)> {
     None
 }
