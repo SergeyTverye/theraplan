@@ -59,7 +59,7 @@ pub struct TheraplanApp {
 }
 
 impl TheraplanApp {
-    pub fn new() -> Self {
+    pub fn new(ctx: egui::Context) -> Self {
         let sessions = storage::load_sessions();
         let next_id = sessions.iter().map(|s| s.id).max().unwrap_or(0) + 1;
         let sessions = Arc::new(Mutex::new(sessions));
@@ -79,7 +79,8 @@ impl TheraplanApp {
             sound_kind.clone(),
         );
 
-        let tray = tray::create();
+        let quit_flag = Arc::new(AtomicBool::new(false));
+        let tray = tray::create(ctx, quit_flag.clone());
 
         let today = Local::now().date_naive();
         Self {
@@ -92,7 +93,7 @@ impl TheraplanApp {
             view_month: today.month(),
             selected: today,
             draft: None,
-            quit_flag: Arc::new(AtomicBool::new(false)),
+            quit_flag,
             pending_quit: false,
             tray,
             toast: None,
@@ -111,10 +112,6 @@ impl TheraplanApp {
 
 impl eframe::App for TheraplanApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if let Some(tray) = &self.tray {
-            tray.poll(ctx, &self.quit_flag);
-        }
-
         if self.quit_flag.load(Ordering::SeqCst) && !self.pending_quit {
             self.pending_quit = true;
             storage::save_sessions(&self.sessions.lock().unwrap());

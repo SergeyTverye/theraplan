@@ -1,0 +1,221 @@
+From 6a6124090248ff6d2b3fc56a4daa18debde19301 Mon Sep 17 00:00:00 2001
+From: SergeyTverye <sergey@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 08:11:36 +0000
+Subject: [PATCH] Fix tray menu and window restore: poll tray events in
+ background thread
+
+- Events were polled in update(), which egui never calls while the window
+  is hidden, so tray menu items and icon clicks never fired.
+- Move menu/icon event handling to a background thread that keeps a clone
+  of the egui Context and wakes the event loop on every event.
+- Left click on the tray icon now shows the window, the menu stays on
+  right click; restore unminimizes before showing and requests focus.
+- Bump version to 1.1.1.
+---
+ Cargo.lock  |  2 +-
+ Cargo.toml  |  2 +-
+ src/app.rs  | 11 +++-----
+ src/main.rs |  2 +-
+ src/tray.rs | 76 ++++++++++++++++++++++++++++++++++++-----------------
+ 5 files changed, 59 insertions(+), 34 deletions(-)
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 407558d..64ef7c1 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -3571,7 +3571,7 @@ dependencies = [
+ 
+ [[package]]
+ name = "theraplan"
+-version = "1.1.0"
++version = "1.1.1"
+ dependencies = [
+  "chrono",
+  "dirs 5.0.1",
+diff --git a/Cargo.toml b/Cargo.toml
+index 3869a0c..a658729 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -1,6 +1,6 @@
+ [package]
+ name = "theraplan"
+-version = "1.1.0"
++version = "1.1.1"
+ edition = "2021"
+ rust-version = "1.77"
+ description = "Расписание сессий для психолога: календарь, клиенты, напоминания, работа в фоне"
+diff --git a/src/app.rs b/src/app.rs
+index 90bb882..db79ea2 100644
+--- a/src/app.rs
++++ b/src/app.rs
+@@ -59,7 +59,7 @@ pub struct TheraplanApp {
+ }
+ 
+ impl TheraplanApp {
+-    pub fn new() -> Self {
++    pub fn new(ctx: egui::Context) -> Self {
+         let sessions = storage::load_sessions();
+         let next_id = sessions.iter().map(|s| s.id).max().unwrap_or(0) + 1;
+         let sessions = Arc::new(Mutex::new(sessions));
+@@ -79,7 +79,8 @@ impl TheraplanApp {
+             sound_kind.clone(),
+         );
+ 
+-        let tray = tray::create();
++        let quit_flag = Arc::new(AtomicBool::new(false));
++        let tray = tray::create(ctx, quit_flag.clone());
+ 
+         let today = Local::now().date_naive();
+         Self {
+@@ -92,7 +93,7 @@ impl TheraplanApp {
+             view_month: today.month(),
+             selected: today,
+             draft: None,
+-            quit_flag: Arc::new(AtomicBool::new(false)),
++            quit_flag,
+             pending_quit: false,
+             tray,
+             toast: None,
+@@ -111,10 +112,6 @@ impl TheraplanApp {
+ 
+ impl eframe::App for TheraplanApp {
+     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+-        if let Some(tray) = &self.tray {
+-            tray.poll(ctx, &self.quit_flag);
+-        }
+-
+         if self.quit_flag.load(Ordering::SeqCst) && !self.pending_quit {
+             self.pending_quit = true;
+             storage::save_sessions(&self.sessions.lock().unwrap());
+diff --git a/src/main.rs b/src/main.rs
+index 5f70bfc..6cb0356 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -34,7 +34,7 @@ fn main() -> eframe::Result<()> {
+         options,
+         Box::new(|cc| {
+             style::apply(&cc.egui_ctx);
+-            Ok(Box::new(app::TheraplanApp::new()))
++            Ok(Box::new(app::TheraplanApp::new(cc.egui_ctx.clone())))
+         }),
+     )
+ }
+diff --git a/src/tray.rs b/src/tray.rs
+index d2ee4ef..263f86e 100644
+--- a/src/tray.rs
++++ b/src/tray.rs
+@@ -3,8 +3,14 @@ use std::sync::Arc;
+ 
+ use eframe::egui;
+ 
+-/// Значок в трее: меню «Показать окно» / «Выход».
+-/// События меню опрашиваются в update() приложения.
++/// Значок в трее: левый клик показывает окно, правый открывает меню
++/// («Показать окно» / «Выход»).
++///
++/// События трея читаются в фоновом потоке: когда окно скрыто,
++/// egui не вызывает update(), и опрашивать очередь в update() нельзя —
++/// события копились бы и никогда не обрабатывались. Поток держит клон
++/// контекста egui и будит event loop при каждом событии, поэтому и меню,
++/// и клик по иконке работают и при скрытом окне.
+ 
+ #[cfg(feature = "tray")]
+ use std::sync::atomic::Ordering;
+@@ -12,10 +18,11 @@ use std::sync::atomic::Ordering;
+ #[cfg(feature = "tray")]
+ pub struct Tray {
+     _tray: tray_icon::TrayIcon,
++    _thread: std::thread::JoinHandle<()>,
+ }
+ 
+ #[cfg(feature = "tray")]
+-pub fn create() -> Option<Tray> {
++pub fn create(ctx: egui::Context, quit_flag: Arc<AtomicBool>) -> Option<Tray> {
+     let menu = tray_icon::menu::Menu::new();
+     let show_item = tray_icon::menu::MenuItem::with_id("show", "Показать окно", true, None);
+     let quit_item = tray_icon::menu::MenuItem::with_id("quit", "Выход", true, None);
+@@ -30,27 +37,53 @@ pub fn create() -> Option<Tray> {
+         .with_menu(Box::new(menu))
+         .with_tooltip("Theraplan — расписание сессий")
+         .with_icon(icon)
+-        .with_menu_on_left_click(true)
++        // Левый клик — окно, меню остаётся на правой кнопке.
++        .with_menu_on_left_click(false)
+         .build()
+         .ok()?;
+ 
+-    Some(Tray { _tray: tray })
++    let menu_rx = tray_icon::menu::MenuEvent::receiver().clone();
++    let icon_rx = tray_icon::TrayIconEvent::receiver().clone();
++    let quit_flag = quit_flag.clone();
++    let thread = std::thread::Builder::new()
++        .name("tray-events".into())
++        .spawn(move || loop {
++            // События меню.
++            while let Ok(event) = menu_rx.try_recv() {
++                match event.id.0.as_str() {
++                    "show" => show_main_window(&ctx),
++                    "quit" => {
++                        quit_flag.store(true, Ordering::SeqCst);
++                        ctx.request_repaint();
++                    }
++                    _ => {}
++                }
++            }
++            // Клик и двойной клик по самой иконке — тоже показать окно.
++            while let Ok(ev) = icon_rx.try_recv() {
++                if matches!(
++                    ev,
++                    tray_icon::TrayIconEvent::Click { .. }
++                        | tray_icon::TrayIconEvent::DoubleClick { .. }
++                ) {
++                    show_main_window(&ctx);
++                }
++            }
++            std::thread::sleep(std::time::Duration::from_millis(100));
++        })
++        .ok()?;
++
++    Some(Tray { _tray: tray, _thread: thread })
+ }
+ 
+ #[cfg(feature = "tray")]
+-impl Tray {
+-    pub fn poll(&self, ctx: &egui::Context, quit_flag: &Arc<AtomicBool>) {
+-        while let Ok(event) = tray_icon::menu::MenuEvent::receiver().try_recv() {
+-            match event.id.0.as_str() {
+-                "show" => {
+-                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+-                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+-                }
+-                "quit" => quit_flag.store(true, Ordering::SeqCst),
+-                _ => {}
+-            }
+-        }
+-    }
++fn show_main_window(ctx: &egui::Context) {
++    // Порядок важен: сначала снять свернутость, потом показать и забрать фокус.
++    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
++    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
++    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
++    // Окно скрыто — egui спит; без будильки команды не выполнятся.
++    ctx.request_repaint();
+ }
+ 
+ // Без фичи `tray` — стаб, приложение работает в обычном оконном режиме.
+@@ -58,11 +91,6 @@ impl Tray {
+ pub struct Tray;
+ 
+ #[cfg(not(feature = "tray"))]
+-pub fn create() -> Option<Tray> {
++pub fn create(_ctx: egui::Context, _quit_flag: Arc<AtomicBool>) -> Option<Tray> {
+     None
+ }
+-
+-#[cfg(not(feature = "tray"))]
+-impl Tray {
+-    pub fn poll(&self, _ctx: &egui::Context, _quit_flag: &Arc<AtomicBool>) {}
+-}
+-- 
+2.39.5
+
