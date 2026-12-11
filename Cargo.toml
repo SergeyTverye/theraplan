@@ -1,10 +1,10 @@
 [package]
 name = "theraplan"
-version = "1.1.3"
+version = "1.2.0"
 edition = "2021"
 rust-version = "1.77"
 description = "Расписание сессий для психолога: календарь, клиенты, напоминания, работа в фоне"
-license = "MIT"
+license = "CC-BY-4.0"
 keywords = ["calendar", "psychology", "scheduler", "gui"]
 categories = ["gui"]
 

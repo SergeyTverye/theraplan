@@ -59,6 +59,7 @@ pub struct TheraplanApp {
     quitting: bool,
     toast: Option<(String, Option<Color32>, Instant)>,
     next_id: u64,
+    about_open: bool,
 }
 
 /// Общее состояние, живущее дольше окна: сессии, флажки настроек и
@@ -121,6 +122,7 @@ impl TheraplanApp {
             quitting: false,
             toast: None,
             next_id,
+            about_open: false,
         };
         app
     }
@@ -202,6 +204,7 @@ impl eframe::App for TheraplanApp {
             });
 
         self.draft_window(ctx);
+        self.about_window(ctx);
         self.toast_bar(ctx);
     }
 }
@@ -247,6 +250,21 @@ impl TheraplanApp {
                         .size(12.0)
                         .color(MUTED),
                 );
+                // Малозаметный «?» в углу: окно о программе, авторе и лицензии.
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add_space(10.0);
+                    let resp = ui.add(
+                        egui::Button::new(RichText::new("?").size(13.0).color(MUTED))
+                            .fill(PANEL)
+                            .rounding(Rounding::same(8.0))
+                            .min_size(Vec2::new(26.0, 24.0)),
+                    );
+                    let want_about = resp.clicked();
+                    resp.on_hover_text("О Theraplan");
+                    if want_about {
+                        self.about_open = true;
+                    }
+                });
             });
         });
     }
@@ -1015,6 +1033,63 @@ impl TheraplanApp {
         if let Some(a) = action {
             self.apply(a);
         }
+    }
+
+    /// Небольшое окно о программе: автор, сайт и лицензия с атрибуцией.
+    fn about_window(&mut self, ctx: &egui::Context) {
+        if !self.about_open {
+            return;
+        }
+        let version = env!("CARGO_PKG_VERSION");
+        egui::Window::new(RichText::new("О Theraplan").size(16.0).strong())
+            .open(&mut self.about_open)
+            .collapsible(false)
+            .resizable(false)
+            .min_width(360.0)
+            .show(ctx, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.label(RichText::new("Theraplan").size(22.0).strong().color(TEXT));
+                    ui.label(
+                        RichText::new(format!("расписание сессий · версия {version}"))
+                            .size(12.0)
+                            .color(MUTED),
+                    );
+                });
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("Автор: Тверье Сергей, психолог")
+                        .size(14.0)
+                        .strong(),
+                );
+                ui.hyperlink_to("b17.ru/stverye", "https://www.b17.ru/stverye/");
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("Исходный код и обновления:")
+                        .size(12.5)
+                        .color(MUTED),
+                );
+                ui.hyperlink_to(
+                    "github.com/SergeyTverye/theraplan",
+                    "https://github.com/SergeyTverye/theraplan/",
+                );
+                ui.add_space(10.0);
+                ui.label(RichText::new("Лицензия: CC BY 4.0").size(13.0).strong());
+                ui.label(
+                    RichText::new(
+                        "Свободное использование, изменение и распространение — \
+                         с обязательным указанием авторства: «Тверье Сергей» и \
+                         ссылка на источник.",
+                    )
+                    .size(12.5)
+                    .color(MUTED),
+                );
+                ui.hyperlink_to(
+                    "Текст лицензии (Creative Commons Attribution 4.0)",
+                    "https://creativecommons.org/licenses/by/4.0/",
+                );
+            });
     }
 
     fn toast_bar(&self, ctx: &egui::Context) {

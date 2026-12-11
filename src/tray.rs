@@ -82,12 +82,21 @@ pub fn create() -> Option<(TrayHandle, crossbeam_channel::Receiver<TrayCmd>, Sen
                 }
             }
             // Клик и двойной клик по самой иконке — тоже показать окно.
+            // Реагируем ТОЛЬКО на левую кнопку: правый клик открывает меню,
+            // и будить окно в этот момент нельзя — SetForegroundWindow
+            // вырывает фокус у всплывающего меню, и оно мгновенно закрывается
+            // (баг v1.1.3: меню мелькало на миллисекунду и исчезало).
             while let Ok(ev) = icon_rx.try_recv() {
-                if matches!(
-                    ev,
-                    tray_icon::TrayIconEvent::Click { .. }
-                        | tray_icon::TrayIconEvent::DoubleClick { .. }
-                ) {
+                let left = match ev {
+                    tray_icon::TrayIconEvent::Click { button, .. } => {
+                        button == tray_icon::MouseButton::Left
+                    }
+                    tray_icon::TrayIconEvent::DoubleClick { button, .. } => {
+                        button == tray_icon::MouseButton::Left
+                    }
+                    _ => false,
+                };
+                if left {
                     state.wake();
                     let _ = cmd_tx.send(TrayCmd::Show);
                 }
