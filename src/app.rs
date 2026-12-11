@@ -182,13 +182,15 @@ impl eframe::App for TheraplanApp {
             if let Some(ctl) = &self.tray_ctl {
                 #[cfg(windows)]
                 {
-                    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-                    let hwnd = frame.window_handle().ok().and_then(|h| {
-                        match h.raw_window_handle() {
+                    use raw_window_handle::{HasRawWindowHandle, HasWindowHandle, RawWindowHandle};
+                    let hwnd = frame
+                        .window_handle()
+                        .ok()
+                        .and_then(|h| h.raw_window_handle().ok())
+                        .and_then(|raw| match raw {
                             RawWindowHandle::Win32(w) => Some(w.hwnd.get()),
                             _ => None,
-                        }
-                    });
+                        });
                     let _ = ctl.send(TrayMsg::WindowUp { ctx: ctx.clone(), hwnd });
                 }
                 #[cfg(not(windows))]
