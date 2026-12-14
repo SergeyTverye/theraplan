@@ -166,6 +166,12 @@ pub struct Activity {
     pub paid: bool,
     #[serde(default)]
     pub note: String,
+    /// Идентификатор серии повторяющихся событий (None — обычная запись).
+    #[serde(default)]
+    pub series: Option<u64>,
+    /// Правило повторения серии (для пометки в списке).
+    #[serde(default)]
+    pub repeat: Option<RepeatKind>,
     #[serde(default = "default_reminder")]
     pub reminder_min: u32,
     #[serde(default)]
@@ -204,6 +210,12 @@ pub struct ActivityDraft {
     pub note: String,
     /// Напоминание: минут до начала (для событий с указанным временем).
     pub reminder_min: u32,
+    /// Вариант повторения новых событий (None — не повторять).
+    pub repeat: Option<RepeatKind>,
+    /// Дата, до которой создаются повторяющиеся события.
+    pub repeat_until: NaiveDate,
+    /// Подсказка формы: редактируемое событие входит в серию из N записей.
+    pub series_hint: Option<usize>,
 }
 
 impl ActivityDraft {
@@ -220,6 +232,9 @@ impl ActivityDraft {
             paid: false,
             note: String::new(),
             reminder_min,
+            repeat: None,
+            repeat_until: date + chrono::Duration::days(90),
+            series_hint: None,
         }
     }
 
@@ -239,6 +254,9 @@ impl ActivityDraft {
             paid: a.paid,
             note: a.note.clone(),
             reminder_min: a.reminder_min,
+            repeat: None,
+            repeat_until: a.date + chrono::Duration::days(90),
+            series_hint: None,
         }
     }
 
@@ -251,6 +269,17 @@ impl ActivityDraft {
     }
 
     pub fn build(&self, id: u64) -> Result<Activity, String> {
+        self.build_for(id, self.date, None, None)
+    }
+
+    /// Собрать событие на конкретную дату (для серий повторяющихся событий).
+    pub fn build_for(
+        &self,
+        id: u64,
+        date: NaiveDate,
+        series: Option<u64>,
+        repeat: Option<RepeatKind>,
+    ) -> Result<Activity, String> {
         let title = self.title.trim().to_string();
         if title.is_empty() {
             return Err("Укажите название".to_owned());
@@ -276,7 +305,7 @@ impl ActivityDraft {
         };
         Ok(Activity {
             id,
-            date: self.date,
+            date,
             start,
             duration_min: if self.with_time { Some(self.duration_min) } else { None },
             kind: self.kind,
@@ -284,6 +313,8 @@ impl ActivityDraft {
             cost,
             paid: self.paid,
             note: self.note.trim().to_string(),
+            series,
+            repeat,
             reminder_min: self.reminder_min,
             reminder_sent: false,
         })
@@ -421,10 +452,19 @@ fn days_in_month(y: i32, m: u32) -> u32 {
 /// Шаг 7/14 дней сохраняет день недели; месячный шаг держит исходное число месяца
 /// (31-е в коротком месяце превращается в последний день этого месяца).
 pub fn repeat_dates(d: &Draft) -> Vec<NaiveDate> {
-    let Some(kind) = d.repeat else { return vec![d.date] };
-    let anchor_day = d.date.day();
-    let mut dates = vec![d.date];
-    let mut cur = d.date;
+    repeat_dates_from(d.date, d.repeat_until, d.repeat)
+}
+
+/// Даты серии повторяющихся событий: от date до until включительно с заданным шагом.
+pub fn repeat_dates_from(
+    date: NaiveDate,
+    until: NaiveDate,
+    kind: Option<RepeatKind>,
+) -> Vec<NaiveDate> {
+    let Some(kind) = kind else { return vec![date] };
+    let anchor_day = date.day();
+    let mut dates = vec![date];
+    let mut cur = date;
     while dates.len() < MAX_SERIES_LEN {
         cur = match kind {
             RepeatKind::Weekly => cur + chrono::Duration::days(7),
@@ -442,7 +482,7 @@ pub fn repeat_dates(d: &Draft) -> Vec<NaiveDate> {
                 }
             }
         };
-        if cur > d.repeat_until {
+        if cur > until {
             break;
         }
         dates.push(cur);
@@ -471,6 +511,30 @@ pub fn apply_series_edit(s: &mut Session, new: &Session, is_target: bool, today:
     if is_target {
         s.note = new.note.clone();
         s.date = new.date;
+    }
+}
+
+/// Применить правку события к записи серии повторяющихся событий развития.
+///
+/// `new` — новая версия события из формы редактирования, `is_target` — это та запись,
+/// которую редактировали. Правила (как у встреч с клиентами):
+/// - название и тип события обновляются у всех записей серии, включая прошлые;
+/// - время начала, длительность, стоимость и напоминание обновляются только у текущих
+///   и будущих записей — исторические остаются как прошли;
+/// - заметка и дата меняются только у редактируемой записи;
+/// - отметка «оплачено» и флаг отправленного напоминания не затрагиваются.
+pub fn apply_activity_series_edit(a: &mut Activity, new: &Activity, is_target: bool, today: NaiveDate) {
+    a.title = new.title.clone();
+    a.kind = new.kind;
+    if a.date >= today {
+        a.start = new.start;
+        a.duration_min = new.duration_min;
+        a.cost = new.cost;
+        a.reminder_min = new.reminder_min;
+    }
+    if is_target {
+        a.note = new.note.clone();
+        a.date = new.date;
     }
 }
 
@@ -667,6 +731,82 @@ mod tests {
         assert!(d.build(1).unwrap().start_local().is_none());
         d.with_time = true;
         assert!(d.build(1).unwrap().start_local().is_some());
+    }
+
+    #[test]
+    fn activity_repeat_dates_from_steps() {
+        let d0 = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap();
+        let until = NaiveDate::from_ymd_opt(2027, 1, 7).unwrap();
+        let dates = repeat_dates_from(d0, until, Some(RepeatKind::Biweekly));
+        assert_eq!(dates.len(), 3);
+        assert!(dates.windows(2).all(|w| w[1] - w[0] == chrono::Duration::days(14)));
+        assert_eq!(repeat_dates_from(d0, until, None), vec![d0]);
+    }
+
+    #[test]
+    fn activity_series_edit_updates_title_and_kind_everywhere() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 14).unwrap();
+        let mk = |id: u64, date: NaiveDate| {
+            let mut d = ActivityDraft::new(date, 30);
+            d.title = "Интервизия".to_owned();
+            d.kind = ActivityKind::Intervision;
+            d.with_time = true;
+            d.time_str = "18:00".to_owned();
+            d.cost_str = "1000".to_owned();
+            d.build_for(id, date, Some(9), Some(RepeatKind::Weekly)).unwrap()
+        };
+        let past = mk(1, NaiveDate::from_ymd_opt(2026, 12, 7).unwrap());
+        let fut = mk(2, NaiveDate::from_ymd_opt(2026, 12, 21).unwrap());
+        let mut new = mk(2, NaiveDate::from_ymd_opt(2026, 12, 21).unwrap());
+        new.title = "Группа интервизии".to_owned();
+        new.kind = ActivityKind::Supervision;
+        new.note = "тема: работа с родителями".to_owned();
+
+        let mut p = past.clone();
+        apply_activity_series_edit(&mut p, &new, false, today);
+        assert_eq!(p.title, "Группа интервизии");
+        assert_eq!(p.kind, ActivityKind::Supervision);
+        assert_eq!(p.start, past.start);
+        assert_eq!(p.cost, past.cost);
+        assert_eq!(p.note, "");
+
+        let mut f = fut.clone();
+        apply_activity_series_edit(&mut f, &new, false, today);
+        assert_eq!(f.title, "Группа интервизии");
+        assert_eq!(f.start, new.start);
+        assert_eq!(f.cost, new.cost);
+        assert_eq!(f.note, "");
+    }
+
+    #[test]
+    fn activity_series_edit_keeps_paid_and_reminder_state() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 14).unwrap();
+        let date = NaiveDate::from_ymd_opt(2026, 12, 21).unwrap();
+        let mut d = ActivityDraft::new(date, 30);
+        d.title = "Супервизия".to_owned();
+        d.with_time = true;
+        let mut fut = d.build_for(2, date, Some(5), Some(RepeatKind::Weekly)).unwrap();
+        fut.paid = true;
+        fut.reminder_sent = true;
+        let new = d.build_for(2, date, Some(5), Some(RepeatKind::Weekly)).unwrap();
+
+        let mut s = fut.clone();
+        apply_activity_series_edit(&mut s, &new, true, today);
+        assert!(s.paid);
+        assert!(s.reminder_sent);
+        assert_eq!(s.reminder_min, new.reminder_min);
+    }
+
+    #[test]
+    fn activity_json_without_series_loads() {
+        // Старый activities.json до v1.6.0 не содержит полей серии — должен загрузиться.
+        let json = r#"{"id":3,"date":"2026-12-10","kind":"intervision","title":"Интервизия"}"#;
+        let a: Activity = serde_json::from_str(json).unwrap();
+        assert_eq!(a.series, None);
+        assert_eq!(a.repeat, None);
+        assert_eq!(a.reminder_min, 30);
+        assert_eq!(a.start, None);
+        assert!(!a.paid);
     }
 
     #[test]

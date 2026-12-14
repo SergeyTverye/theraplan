@@ -1,6 +1,6 @@
 [package]
 name = "theraplan"
-version = "1.5.0"
+version = "1.6.0"
 edition = "2021"
 rust-version = "1.77"
 description = "Расписание сессий для психолога: календарь, клиенты, напоминания, развития и траты, работа в фоне"
