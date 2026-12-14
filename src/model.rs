@@ -1,4 +1,4 @@
-use chrono::{DateTime, Local, NaiveDate, NaiveTime, TimeZone};
+use chrono::{DateTime, Datelike, Local, NaiveDate, NaiveTime, TimeZone};
 use serde::{Deserialize, Serialize};
 
 /// Стандартные варианты длительности сессии, минут.
@@ -6,6 +6,28 @@ pub const DURATIONS: &[u32] = &[30, 45, 50, 60, 75, 90, 120];
 
 /// Варианты времени напоминания, минут до начала.
 pub const REMINDER_OPTIONS: &[u32] = &[5, 15, 30, 60];
+
+/// Вариант повторения серии встреч.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RepeatKind {
+    Weekly,
+    Biweekly,
+    Monthly,
+}
+
+impl RepeatKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Weekly => "каждую неделю",
+            Self::Biweekly => "каждые 2 недели",
+            Self::Monthly => "каждый месяц",
+        }
+    }
+    pub fn all() -> [RepeatKind; 3] {
+        [RepeatKind::Weekly, RepeatKind::Biweekly, RepeatKind::Monthly]
+    }
+}
 
 fn default_reminder() -> u32 {
     30
@@ -60,6 +82,12 @@ pub struct Session {
     pub duration_min: u32,
     pub client: String,
     pub kind: SessionKind,
+    /// Идентификатор серии повторяющихся встреч (None — обычная запись).
+    #[serde(default)]
+    pub series: Option<u64>,
+    /// Правило повторения серии (для пометки в списке).
+    #[serde(default)]
+    pub repeat: Option<RepeatKind>,
     #[serde(default)]
     pub fee: Option<f64>,
     #[serde(default)]
@@ -106,6 +134,10 @@ pub struct Draft {
     pub paid: bool,
     pub note: String,
     pub reminder_min: u32,
+    /// Вариант повторения новых встреч (None — не повторять).
+    pub repeat: Option<RepeatKind>,
+    /// Дата, до которой создаются повторяющиеся встречи.
+    pub repeat_until: NaiveDate,
 }
 
 impl Draft {
@@ -121,6 +153,8 @@ impl Draft {
             paid: false,
             note: String::new(),
             reminder_min,
+            repeat: None,
+            repeat_until: date + chrono::Duration::days(90),
         }
     }
 
@@ -136,6 +170,8 @@ impl Draft {
             paid: s.paid,
             note: s.note.clone(),
             reminder_min: s.reminder_min,
+            repeat: None,
+            repeat_until: s.date + chrono::Duration::days(90),
         }
     }
 
@@ -148,6 +184,17 @@ impl Draft {
     }
 
     pub fn build(&self, id: u64) -> Result<Session, String> {
+        self.build_for(id, self.date, None, None)
+    }
+
+    /// Собрать запись на конкретную дату (для серий повторяющихся встреч).
+    pub fn build_for(
+        &self,
+        id: u64,
+        date: NaiveDate,
+        series: Option<u64>,
+        repeat: Option<RepeatKind>,
+    ) -> Result<Session, String> {
         let client = self.client.trim().to_string();
         if client.is_empty() {
             return Err("Укажите имя клиента".to_owned());
@@ -167,11 +214,13 @@ impl Draft {
         };
         Ok(Session {
             id,
-            date: self.date,
+            date,
             start,
             duration_min: self.duration_min,
             client,
             kind: self.kind,
+            series,
+            repeat,
             fee,
             paid: self.paid,
             note: self.note.trim().to_string(),
@@ -179,6 +228,53 @@ impl Draft {
             reminder_sent: false,
         })
     }
+}
+
+/// Максимум встреч в одной серии — защита от случайной даты «до» в далёком будущем.
+pub const MAX_SERIES_LEN: usize = 260;
+
+/// Последний день месяца.
+fn days_in_month(y: i32, m: u32) -> u32 {
+    let first = NaiveDate::from_ymd_opt(y, m, 1).unwrap();
+    let first_next = if m == 12 {
+        NaiveDate::from_ymd_opt(y + 1, 1, 1).unwrap()
+    } else {
+        NaiveDate::from_ymd_opt(y, m + 1, 1).unwrap()
+    };
+    (first_next - first).num_days() as u32
+}
+
+/// Даты серии повторяющихся встреч: от даты черновика до repeat_until включительно.
+/// Шаг 7/14 дней сохраняет день недели; месячный шаг держит исходное число месяца
+/// (31-е в коротком месяце превращается в последний день этого месяца).
+pub fn repeat_dates(d: &Draft) -> Vec<NaiveDate> {
+    let Some(kind) = d.repeat else { return vec![d.date] };
+    let anchor_day = d.date.day();
+    let mut dates = vec![d.date];
+    let mut cur = d.date;
+    while dates.len() < MAX_SERIES_LEN {
+        cur = match kind {
+            RepeatKind::Weekly => cur + chrono::Duration::days(7),
+            RepeatKind::Biweekly => cur + chrono::Duration::days(14),
+            RepeatKind::Monthly => {
+                let (mut y, mut m) = (cur.year(), cur.month());
+                m += 1;
+                if m > 12 {
+                    m = 1;
+                    y += 1;
+                }
+                match NaiveDate::from_ymd_opt(y, m, anchor_day.min(days_in_month(y, m))) {
+                    Some(nd) => nd,
+                    None => break,
+                }
+            }
+        };
+        if cur > d.repeat_until {
+            break;
+        }
+        dates.push(cur);
+    }
+    dates
 }
 
 fn trim_fee(f: f64) -> String {
@@ -222,6 +318,45 @@ mod tests {
     #[test]
     fn empty_fee_is_none() {
         assert_eq!(draft_with("10:00", "", "Анна").build(1).unwrap().fee, None);
+    }
+
+    #[test]
+    fn weekly_series_keeps_weekday() {
+        let mut d = draft_with("10:00", "", "Анна");
+        d.repeat = Some(RepeatKind::Weekly);
+        d.repeat_until = NaiveDate::from_ymd_opt(2026, 12, 24).unwrap();
+        let dates = repeat_dates(&d);
+        assert_eq!(dates.len(), 3);
+        let wd = dates[0].weekday();
+        assert!(dates.iter().all(|x| x.weekday() == wd));
+    }
+
+    #[test]
+    fn biweekly_series_steps_two_weeks() {
+        let mut d = draft_with("10:00", "", "Анна");
+        d.repeat = Some(RepeatKind::Biweekly);
+        d.repeat_until = NaiveDate::from_ymd_opt(2027, 1, 7).unwrap();
+        let dates = repeat_dates(&d);
+        assert_eq!(dates[1] - dates[0], chrono::Duration::days(14));
+        assert_eq!(dates[2] - dates[1], chrono::Duration::days(14));
+    }
+
+    #[test]
+    fn monthly_series_clamps_to_short_months() {
+        let mut d = draft_with("10:00", "", "Анна");
+        d.date = NaiveDate::from_ymd_opt(2027, 1, 31).unwrap();
+        d.repeat = Some(RepeatKind::Monthly);
+        d.repeat_until = NaiveDate::from_ymd_opt(2027, 4, 30).unwrap();
+        let dates = repeat_dates(&d);
+        assert_eq!(
+            dates,
+            vec![
+                NaiveDate::from_ymd_opt(2027, 1, 31).unwrap(),
+                NaiveDate::from_ymd_opt(2027, 2, 28).unwrap(),
+                NaiveDate::from_ymd_opt(2027, 3, 31).unwrap(),
+                NaiveDate::from_ymd_opt(2027, 4, 30).unwrap(),
+            ]
+        );
     }
 
     #[test]

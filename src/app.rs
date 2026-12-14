@@ -7,7 +7,8 @@ use chrono::{Datelike, Local, NaiveDate};
 use eframe::egui::{self, pos2, Align, Align2, Color32, Layout, RichText, Rounding, Sense, Ui, Vec2};
 
 use crate::model::{
-    Draft, Session, SessionKind, Settings, SoundKind, DURATIONS, REMINDER_OPTIONS,
+    repeat_dates, Draft, RepeatKind, Session, SessionKind, Settings, SoundKind, DURATIONS,
+    REMINDER_OPTIONS,
 };
 use crate::tray::{TrayCmd, TrayMsg};
 
@@ -38,6 +39,8 @@ enum Action {
     OpenDataDir,
     TogglePaid(u64),
     Delete(u64),
+    DeleteOne(u64),
+    DeleteSeries(u64),
     Edit(u64),
     NewSession,
 }
@@ -60,6 +63,8 @@ pub struct TheraplanApp {
     toast: Option<(String, Option<Color32>, Instant)>,
     next_id: u64,
     about_open: bool,
+    /// Окно выбора при удалении записи из серии: (id записи, id серии).
+    delete_prompt: Option<(u64, u64)>,
 }
 
 /// Общее состояние, живущее дольше окна: сессии, флажки настроек и
@@ -123,6 +128,7 @@ impl TheraplanApp {
             toast: None,
             next_id,
             about_open: false,
+            delete_prompt: None,
         };
         app
     }
@@ -205,6 +211,7 @@ impl eframe::App for TheraplanApp {
 
         self.draft_window(ctx);
         self.about_window(ctx);
+        self.delete_series_window(ctx);
         self.toast_bar(ctx);
     }
 }
@@ -848,20 +855,24 @@ impl TheraplanApp {
             }
             Action::Save => {
                 let Some(d) = self.draft.take() else { return };
-                let sid = d.editing_id.unwrap_or(self.next_id);
-                match d.build(sid) {
-                    Ok(s) => {
-                        let is_new = d.editing_id.is_none();
-                        let date = s.date;
-                        self.upsert(s, is_new);
-                        self.selected = date;
-                        self.view_year = date.year();
-                        self.view_month = date.month();
-                        self.toast("Сохранено");
-                    }
-                    Err(e) => {
-                        self.draft = Some(d);
-                        self.toast_err(e);
+                let is_new = d.editing_id.is_none();
+                if is_new && d.repeat.is_some() {
+                    self.save_series(d);
+                } else {
+                    let sid = d.editing_id.unwrap_or(self.next_id);
+                    match d.build(sid) {
+                        Ok(s) => {
+                            let date = s.date;
+                            self.upsert(s, is_new);
+                            self.selected = date;
+                            self.view_year = date.year();
+                            self.view_month = date.month();
+                            self.toast("Сохранено");
+                        }
+                        Err(e) => {
+                            self.draft = Some(d);
+                            self.toast_err(e);
+                        }
                     }
                 }
             }
@@ -873,11 +884,59 @@ impl TheraplanApp {
                 }
             }
             Action::Delete(id) => {
+                // Запись из серии: предлагаем выбрать — одна или вся серия.
+                let (series, count) = {
+                    let g = self.sessions.lock().unwrap();
+                    match g.iter().find(|s| s.id == id) {
+                        Some(s) => {
+                            let n = s.series.unwrap_or(0);
+                            let cnt = if n == 0 {
+                                0
+                            } else {
+                                g.iter().filter(|x| x.series == Some(n)).count()
+                            };
+                            (s.series, cnt)
+                        }
+                        None => (None, 0),
+                    }
+                };
+                if let Some(sid) = series.filter(|_| count > 1) {
+                    self.delete_prompt = Some((id, sid));
+                    return;
+                }
                 let mut g = self.sessions.lock().unwrap();
                 let before = g.len();
                 g.retain(|s| s.id != id);
                 if g.len() != before {
                     storage::save_sessions(&g);
+                }
+            }
+            Action::DeleteOne(id) => {
+                let removed = {
+                    let mut g = self.sessions.lock().unwrap();
+                    let before = g.len();
+                    g.retain(|s| s.id != id);
+                    if g.len() != before {
+                        storage::save_sessions(&g);
+                    }
+                    before - g.len()
+                };
+                if removed > 0 {
+                    self.toast("Запись удалена");
+                }
+            }
+            Action::DeleteSeries(sid) => {
+                let removed = {
+                    let mut g = self.sessions.lock().unwrap();
+                    let before = g.len();
+                    g.retain(|s| s.series != Some(sid));
+                    if g.len() != before {
+                        storage::save_sessions(&g);
+                    }
+                    before - g.len()
+                };
+                if removed > 0 {
+                    self.toast(format!("Удалено записей: {removed}"));
                 }
             }
             Action::Edit(id) => {
@@ -910,6 +969,128 @@ impl TheraplanApp {
         }
         if was_new {
             self.next_id += 1;
+        }
+    }
+
+    /// Создать серию повторяющихся встреч из черновика: отдельные записи
+    /// с общим идентификатором серии на каждую дату до repeat_until.
+    fn save_series(&mut self, d: Draft) {
+        if d.repeat_until < d.date {
+            self.draft = Some(d);
+            self.toast_err("Дата окончания повторения раньше первой встречи");
+            return;
+        }
+        let series_id = self.next_id;
+        self.next_id += 1;
+        // Валидность черновика проверяем на первой встрече.
+        let probe = match d.build_for(series_id, d.date, Some(series_id), d.repeat) {
+            Ok(p) => p,
+            Err(e) => {
+                self.draft = Some(d);
+                self.toast_err(e);
+                return;
+            }
+        };
+        let dates = repeat_dates(&d);
+        let start = probe.start;
+        let client_key = d.client.trim().to_lowercase();
+        let mut created = 0usize;
+        let mut skipped = 0usize;
+        {
+            let mut g = self.sessions.lock().unwrap();
+            for dt in dates {
+                // Не дублируем уже существующую встречу того же клиента на то же время.
+                let dup = g
+                    .iter()
+                    .any(|s| s.date == dt && s.start == start && s.client.to_lowercase() == client_key);
+                if dup {
+                    skipped += 1;
+                    continue;
+                }
+                let s = match d.build_for(self.next_id, dt, Some(series_id), d.repeat) {
+                    Ok(s) => s,
+                    Err(_) => break,
+                };
+                g.push(s);
+                self.next_id += 1;
+                created += 1;
+            }
+            g.sort_by_key(|x| (x.date, x.start));
+            storage::save_sessions(&g);
+        }
+        self.draft = None;
+        self.selected = d.date;
+        self.view_year = d.date.year();
+        self.view_month = d.date.month();
+        let mut msg = format!("Добавлено встреч: {created}");
+        if skipped > 0 {
+            msg.push_str(&format!(", пропущено: {skipped} (уже были)"));
+        }
+        self.toast(msg);
+    }
+
+    /// Выбор объёма удаления: одна запись серии или вся серия целиком.
+    fn delete_series_window(&mut self, ctx: &egui::Context) {
+        let Some((id, series_id)) = self.delete_prompt else { return };
+        let count = self
+            .sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|s| s.series == Some(series_id))
+            .count();
+        let mut action: Option<Action> = None;
+        let mut open = true;
+
+        egui::Window::new(RichText::new("Удалить повторяющуюся запись").size(16.0).strong())
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .min_width(380.0)
+            .show(ctx, |ui| {
+                ui.vertical(|ui| {
+                    ui.label(format!(
+                        "Эта запись входит в серию повторяющихся встреч (всего {count})."
+                    ));
+                    ui.label(RichText::new("Что удалить?").size(13.0));
+                    ui.add_space(8.0);
+                    if ui
+                        .add_sized(
+                            [ui.available_width(), 32.0],
+                            egui::Button::new("Удалить только эту запись"),
+                        )
+                        .clicked()
+                    {
+                        action = Some(Action::DeleteOne(id));
+                    }
+                    ui.add_space(4.0);
+                    if ui
+                        .add_sized(
+                            [ui.available_width(), 32.0],
+                            egui::Button::new(format!("Удалить всю серию ({count})")),
+                        )
+                        .clicked()
+                    {
+                        action = Some(Action::DeleteSeries(series_id));
+                    }
+                    ui.add_space(4.0);
+                    if ui
+                        .add_sized([ui.available_width(), 26.0], egui::Button::new("Отмена"))
+                        .clicked()
+                    {
+                        action = None;
+                    }
+                });
+            });
+
+        if !open {
+            self.delete_prompt = None;
+            return;
+        }
+        if let Some(a) = action {
+            self.delete_prompt = None;
+            self.apply(a);
         }
     }
 
@@ -959,6 +1140,36 @@ impl TheraplanApp {
                     );
                 });
                 ui.add_space(8.0);
+
+                if d.editing_id.is_none() {
+                    ui.columns(2, |c| {
+                        c[0].label(RichText::new("Повторение").size(12.5).color(MUTED));
+                        egui::ComboBox::from_id_salt("draft_repeat")
+                            .selected_text(d.repeat.map(|r| r.label()).unwrap_or("не повторять"))
+                            .show_ui(&mut c[0], |ui| {
+                                ui.selectable_value(&mut d.repeat, None, "не повторять");
+                                for r in RepeatKind::all() {
+                                    ui.selectable_value(&mut d.repeat, Some(r), r.label());
+                                }
+                            });
+
+                        c[1].label(RichText::new("Повторять до").size(12.5).color(MUTED));
+                        if d.repeat.is_some() {
+                            c[1].horizontal(|ui| {
+                                if small_button(ui, "‹").clicked() {
+                                    d.repeat_until -= chrono::Duration::days(7);
+                                }
+                                ui.label(d.repeat_until.format("%d.%m.%Y").to_string());
+                                if small_button(ui, "›").clicked() {
+                                    d.repeat_until += chrono::Duration::days(7);
+                                }
+                            });
+                        } else {
+                            c[1].label(RichText::new("—").size(12.5).color(MUTED));
+                        }
+                    });
+                    ui.add_space(8.0);
+                }
 
                 ui.columns(2, |c| {
                     c[0].label(RichText::new("Длительность").size(12.5).color(MUTED));
@@ -1166,6 +1377,9 @@ fn session_card(ui: &mut Ui, s: &Session, actions: &mut Vec<Action>) {
                         .color(MUTED),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if let Some(r) = s.repeat {
+                        chip(ui, r.label());
+                    }
                     if let Some(fee) = s.fee {
                         ui.label(
                             RichText::new(format!("{:.0}", fee))
