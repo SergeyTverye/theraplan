@@ -121,6 +121,175 @@ impl Session {
     }
 }
 
+/// Тип события профессионального развития.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivityKind {
+    Training,
+    Intervision,
+    Supervision,
+}
+
+impl ActivityKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Training => "Обучение",
+            Self::Intervision => "Интервизия",
+            Self::Supervision => "Супервизия",
+        }
+    }
+    pub fn all() -> [ActivityKind; 3] {
+        [ActivityKind::Training, ActivityKind::Intervision, ActivityKind::Supervision]
+    }
+}
+
+/// Стандартные варианты длительности события развития, минут.
+pub const ACTIVITY_DURATIONS: &[u32] = &[45, 60, 90, 120, 180, 240, 480];
+
+/// Событие профессионального развития: обучение, интервизия или супервизия.
+/// Может иметь время и длительность (тогда видно в сетке календаря и в дне),
+/// а также стоимость — трату на это событие (курс, взнос, гонорар ведущему).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Activity {
+    pub id: u64,
+    pub date: NaiveDate,
+    /// Время начала, если указано (None — событие на весь день).
+    #[serde(default)]
+    pub start: Option<NaiveTime>,
+    #[serde(default)]
+    pub duration_min: Option<u32>,
+    pub kind: ActivityKind,
+    pub title: String,
+    #[serde(default)]
+    pub cost: Option<f64>,
+    #[serde(default)]
+    pub paid: bool,
+    #[serde(default)]
+    pub note: String,
+    #[serde(default = "default_reminder")]
+    pub reminder_min: u32,
+    #[serde(default)]
+    pub reminder_sent: bool,
+}
+
+impl Activity {
+    /// Время окончания, если задано время начала.
+    pub fn end_time(&self) -> Option<NaiveTime> {
+        self.start.map(|s| {
+            s + chrono::Duration::minutes(self.duration_min.unwrap_or(0).min(24 * 60) as i64)
+        })
+    }
+
+    /// Локальное время начала события, если время задано.
+    pub fn start_local(&self) -> Option<DateTime<Local>> {
+        let start = self.start?;
+        let naive = self.date.and_time(start);
+        Local.from_local_datetime(&naive).single()
+    }
+}
+
+/// Черновик формы добавления/редактирования события развития.
+#[derive(Clone)]
+pub struct ActivityDraft {
+    pub editing_id: Option<u64>,
+    pub kind: ActivityKind,
+    pub title: String,
+    pub date: NaiveDate,
+    /// Показывать ли время начала (иначе — событие на весь день).
+    pub with_time: bool,
+    pub time_str: String,
+    pub duration_min: u32,
+    pub cost_str: String,
+    pub paid: bool,
+    pub note: String,
+    /// Напоминание: минут до начала (для событий с указанным временем).
+    pub reminder_min: u32,
+}
+
+impl ActivityDraft {
+    pub fn new(date: NaiveDate, reminder_min: u32) -> Self {
+        Self {
+            editing_id: None,
+            kind: ActivityKind::Training,
+            title: String::new(),
+            date,
+            with_time: false,
+            time_str: "18:00".to_owned(),
+            duration_min: 90,
+            cost_str: String::new(),
+            paid: false,
+            note: String::new(),
+            reminder_min,
+        }
+    }
+
+    pub fn from_activity(a: &Activity) -> Self {
+        Self {
+            editing_id: Some(a.id),
+            kind: a.kind,
+            title: a.title.clone(),
+            date: a.date,
+            with_time: a.start.is_some(),
+            time_str: a
+                .start
+                .map(|t| t.format("%H:%M").to_string())
+                .unwrap_or_default(),
+            duration_min: a.duration_min.unwrap_or(90),
+            cost_str: a.cost.map(|f| trim_fee(f)).unwrap_or_default(),
+            paid: a.paid,
+            note: a.note.clone(),
+            reminder_min: a.reminder_min,
+        }
+    }
+
+    pub fn title(&self) -> &'static str {
+        if self.editing_id.is_some() {
+            "Редактировать событие"
+        } else {
+            "Новое событие развития"
+        }
+    }
+
+    pub fn build(&self, id: u64) -> Result<Activity, String> {
+        let title = self.title.trim().to_string();
+        if title.is_empty() {
+            return Err("Укажите название".to_owned());
+        }
+        let start = if self.with_time {
+            Some(
+                NaiveTime::parse_from_str(self.time_str.trim(), "%H:%M")
+                    .map_err(|_| "Время должно быть в формате ЧЧ:ММ, например 18:00".to_owned())?,
+            )
+        } else {
+            None
+        };
+        let cost = if self.cost_str.trim().is_empty() {
+            None
+        } else {
+            Some(
+                self.cost_str
+                    .trim()
+                    .replace(',', ".")
+                    .parse::<f64>()
+                    .map_err(|_| "Стоимость должна быть числом".to_owned())?,
+            )
+        };
+        Ok(Activity {
+            id,
+            date: self.date,
+            start,
+            duration_min: if self.with_time { Some(self.duration_min) } else { None },
+            kind: self.kind,
+            title,
+            cost,
+            paid: self.paid,
+            note: self.note.trim().to_string(),
+            reminder_min: self.reminder_min,
+            reminder_sent: false,
+        })
+    }
+}
+
 /// Черновик формы добавления/редактирования записи.
 #[derive(Clone)]
 pub struct Draft {
@@ -452,6 +621,52 @@ mod tests {
         assert!(s.paid);
         assert!(s.reminder_sent);
         assert_eq!(s.reminder_min, new.reminder_min);
+    }
+
+    #[test]
+    fn activity_build_validates() {
+        let mut d = ActivityDraft::new(NaiveDate::from_ymd_opt(2026, 12, 15).unwrap(), 30);
+        assert!(d.build(1).is_err()); // нет названия
+        d.title = "Курс КПТ".to_owned();
+        let a = d.build(1).unwrap();
+        assert!(a.start.is_none());
+        assert!(a.duration_min.is_none());
+        d.with_time = true;
+        d.time_str = "bad".to_owned();
+        assert!(d.build(1).is_err());
+        d.time_str = "18:30".to_owned();
+        d.cost_str = "5 000".to_owned();
+        assert!(d.build(1).is_err());
+        d.cost_str = "5000".to_owned();
+        let a = d.build(2).unwrap();
+        assert_eq!(a.start, Some(NaiveTime::from_hms_opt(18, 30, 0).unwrap()));
+        assert_eq!(a.duration_min, Some(90));
+        assert_eq!(a.cost, Some(5000.0));
+    }
+
+    #[test]
+    fn activity_json_roundtrip_keeps_defaults() {
+        let mut d = ActivityDraft::new(NaiveDate::from_ymd_opt(2026, 12, 15).unwrap(), 30);
+        d.title = "Интервизия".to_owned();
+        d.kind = ActivityKind::Intervision;
+        let a = d.build(7).unwrap();
+        let json = serde_json::to_string(&a).unwrap();
+        let back: Activity = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.kind, ActivityKind::Intervision);
+        assert!(back.start.is_none());
+        assert!(!back.paid);
+        assert_eq!(back.note, "");
+        assert_eq!(back.reminder_min, 30);
+        assert!(!back.reminder_sent);
+    }
+
+    #[test]
+    fn activity_start_local_needs_time() {
+        let mut d = ActivityDraft::new(NaiveDate::from_ymd_opt(2026, 12, 15).unwrap(), 30);
+        d.title = "Супервизия".to_owned();
+        assert!(d.build(1).unwrap().start_local().is_none());
+        d.with_time = true;
+        assert!(d.build(1).unwrap().start_local().is_some());
     }
 
     #[test]

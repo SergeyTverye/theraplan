@@ -7,8 +7,8 @@ use chrono::{Datelike, Local, NaiveDate};
 use eframe::egui::{self, pos2, Align, Align2, Color32, Layout, RichText, Rounding, Sense, Ui, Vec2};
 
 use crate::model::{
-    repeat_dates, Draft, RepeatKind, Session, SessionKind, Settings, SoundKind, DURATIONS,
-    REMINDER_OPTIONS,
+    repeat_dates, Activity, ActivityDraft, ActivityKind, Draft, RepeatKind, Session, SessionKind,
+    Settings, SoundKind, ACTIVITY_DURATIONS, DURATIONS, REMINDER_OPTIONS,
 };
 use crate::tray::{TrayCmd, TrayMsg};
 
@@ -28,6 +28,7 @@ const WEEKDAYS: [&str; 7] = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "В
 #[derive(PartialEq, Clone, Copy)]
 enum Tab {
     Calendar,
+    Development,
     Overview,
     Settings,
 }
@@ -49,6 +50,14 @@ enum Action {
     DeleteHistoryConfirm,
     Edit(u64),
     NewSession,
+    // --- События развития (обучение, интервизия, супервизия) ---
+    NewActivity,
+    SaveActivity,
+    ToggleActivityPaid(u64),
+    EditActivity(u64),
+    DeleteActivity(u64),
+    /// Экспорт событий развития в CSV.
+    ExportActivities,
 }
 
 /// Правка записи серии: оригинал и новая версия ждут выбора области применения.
@@ -62,6 +71,8 @@ struct SeriesEdit {
 
 pub struct TheraplanApp {
     sessions: Arc<Mutex<Vec<Session>>>,
+    /// События профессионального развития: обучения, интервизии, супервизии.
+    activities: Arc<Mutex<Vec<Activity>>>,
     notify_enabled: Arc<Mutex<bool>>,
     sound_kind: Arc<Mutex<SoundKind>>,
     settings: Settings,
@@ -70,6 +81,10 @@ pub struct TheraplanApp {
     view_month: u32,
     selected: NaiveDate,
     draft: Option<Draft>,
+    /// Черновик формы события развития.
+    draft_activity: Option<ActivityDraft>,
+    /// Фильтр списка развития: конкретный тип или все (None).
+    act_filter: Option<ActivityKind>,
     cmd_rx: Receiver<TrayCmd>,
     tray_ctl: Option<Sender<TrayMsg>>,
     reported_window: bool,
@@ -90,6 +105,7 @@ pub struct TheraplanApp {
 /// фоновый поток напоминаний пересоздавать нельзя.
 struct Shared {
     sessions: Arc<Mutex<Vec<Session>>>,
+    activities: Arc<Mutex<Vec<Activity>>>,
     notify_enabled: Arc<Mutex<bool>>,
     sound_kind: Arc<Mutex<SoundKind>>,
 }
@@ -99,7 +115,14 @@ static SHARED: OnceLock<Shared> = OnceLock::new();
 impl TheraplanApp {
     pub fn new(cmd_rx: Receiver<TrayCmd>, tray_ctl: Option<Sender<TrayMsg>>) -> Self {
         let sessions_v = storage::load_sessions();
-        let next_id = sessions_v.iter().map(|s| s.id).max().unwrap_or(0) + 1;
+        let activities_v = storage::load_activities();
+        let next_id = sessions_v
+            .iter()
+            .map(|s| s.id)
+            .chain(activities_v.iter().map(|a| a.id))
+            .max()
+            .unwrap_or(0)
+            + 1;
         let mut settings = storage::load_settings();
         // Синхронизируем флажок автозапуска с реальным состоянием системы:
         // если пункт автозапуска кто-то удалил, отражаем это в настройках.
@@ -111,11 +134,18 @@ impl TheraplanApp {
 
         let shared = SHARED.get_or_init(|| {
             let sessions = Arc::new(Mutex::new(sessions_v.clone()));
+            let activities = Arc::new(Mutex::new(storage::load_activities()));
             let notify_enabled = Arc::new(Mutex::new(settings.notifications));
             let sound_kind = Arc::new(Mutex::new(settings.sound));
-            reminders::spawn(sessions.clone(), notify_enabled.clone(), sound_kind.clone());
+            reminders::spawn(
+                sessions.clone(),
+                activities.clone(),
+                notify_enabled.clone(),
+                sound_kind.clone(),
+            );
             Shared {
                 sessions,
+                activities,
                 notify_enabled,
                 sound_kind,
             }
@@ -131,6 +161,7 @@ impl TheraplanApp {
         let today = Local::now().date_naive();
         let app = Self {
             sessions: shared.sessions.clone(),
+            activities: shared.activities.clone(),
             notify_enabled: shared.notify_enabled.clone(),
             sound_kind: shared.sound_kind.clone(),
             settings,
@@ -139,6 +170,8 @@ impl TheraplanApp {
             view_month: today.month(),
             selected: today,
             draft: None,
+            draft_activity: None,
+            act_filter: None,
             cmd_rx,
             tray_ctl,
             reported_window: false,
@@ -226,11 +259,13 @@ impl eframe::App for TheraplanApp {
             .frame(egui::Frame::none().fill(BG).inner_margin(egui::Margin::same(22.0)))
             .show(ctx, |ui| match self.tab {
                 Tab::Calendar => self.ui_calendar(ui),
+                Tab::Development => self.ui_development(ui),
                 Tab::Overview => self.ui_overview(ui),
                 Tab::Settings => self.ui_settings(ui),
             });
 
         self.draft_window(ctx);
+        self.draft_activity_window(ctx);
         self.about_window(ctx);
         self.delete_series_window(ctx);
         self.series_edit_window(ctx);
@@ -254,6 +289,7 @@ impl TheraplanApp {
 
         let tabs = [
             (Tab::Calendar, "Календарь"),
+            (Tab::Development, "Развитие"),
             (Tab::Overview, "Обзор"),
             (Tab::Settings, "Настройки"),
         ];
@@ -266,6 +302,18 @@ impl TheraplanApp {
 
         ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
             ui.add_space(18.0);
+            {
+                let acts = self.activities.lock().map(|a| a.len()).unwrap_or(0);
+                ui.horizontal(|ui| {
+                    ui.add_space(18.0);
+                    ui.label(
+                        RichText::new(format!("Событий развития: {acts}"))
+                            .size(12.0)
+                            .color(MUTED),
+                    );
+                });
+                ui.add_space(2.0);
+            }
             ui.horizontal(|ui| {
                 ui.add_space(18.0);
                 let n = self.sessions.lock().map(|s| s.len()).unwrap_or(0);
@@ -324,6 +372,9 @@ impl TheraplanApp {
                 let mut action: Option<Action> = None;
                 if primary_button(ui, "+  Записать клиента").clicked() {
                     action = Some(Action::NewSession);
+                }
+                if small_button(ui, "+ Обучение").clicked() {
+                    action = Some(Action::NewActivity);
                 }
                 if small_button(ui, "Сегодня").clicked() {
                     self.selected = today;
@@ -399,7 +450,10 @@ impl TheraplanApp {
         let days = (first_next - first).num_days() as u32;
         let offset = first.weekday().num_days_from_monday() as usize;
 
-        let mut by_day: BTreeMap<u32, Vec<(chrono::NaiveTime, String)>> = BTreeMap::new();
+        // Элемент дня: сессия или событие развития (с цветной точкой).
+        // Событие без времени попадает в начало дня.
+        let mut by_day: BTreeMap<u32, Vec<(chrono::NaiveTime, String, Option<ActivityKind>)>> =
+            BTreeMap::new();
         {
             let g = self.sessions.lock().unwrap();
             for s in g.iter() {
@@ -407,12 +461,24 @@ impl TheraplanApp {
                     by_day
                         .entry(s.date.day())
                         .or_default()
-                        .push((s.start, s.client.clone()));
+                        .push((s.start, s.client.clone(), None));
+                }
+            }
+            let a = self.activities.lock().unwrap();
+            for x in a.iter() {
+                if x.date.year() == y && x.date.month() == m {
+                    let t = x.start.unwrap_or(chrono::NaiveTime::MIN);
+                    by_day
+                        .entry(x.date.day())
+                        .or_default()
+                        .push((t, x.title.clone(), Some(x.kind)));
                 }
             }
         }
         for (_, v) in by_day.iter_mut() {
-            v.sort();
+            v.sort_by(|p, q| {
+                (p.2.is_some(), p.0, p.1.clone()).cmp(&(q.2.is_some(), q.0, q.1.clone()))
+            });
         }
 
         let selected = self.selected;
@@ -511,7 +577,7 @@ impl TheraplanApp {
                     if let Some(list) = by_day.get(&day) {
                         let mut yy = rect.top() + 28.0;
                         let mut shown = 0;
-                        for (time, client) in list {
+                        for (time, label, kind) in list {
                             if yy + 14.0 > rect.bottom() - 6.0 {
                                 let rest = list.len() - shown;
                                 painter.text(
@@ -523,16 +589,42 @@ impl TheraplanApp {
                                 );
                                 break;
                             }
-                            let label = format!("{} {}", time.format("%H:%M"), truncate_str(client, max_chars));
+                            let (text_x, text) = match kind {
+                                Some(k) => {
+                                    // Точка в цвет типа события: обучение, интервизия, супервизия.
+                                    painter.circle_filled(
+                                        pos2(rect.left() + 11.0, yy + 6.0),
+                                        2.5,
+                                        kind_color(*k),
+                                    );
+                                    let t = if *time == chrono::NaiveTime::MIN {
+                                        truncate_str(label, max_chars)
+                                    } else {
+                                        format!(
+                                            "{} {}",
+                                            time.format("%H:%M"),
+                                            truncate_str(label, max_chars.saturating_sub(6))
+                                        )
+                                    };
+                                    (rect.left() + 17.0, t)
+                                }
+                                None => (
+                                    rect.left() + 8.0,
+                                    format!("{} {}", time.format("%H:%M"), truncate_str(label, max_chars)),
+                                ),
+                            };
                             painter.text(
-                                pos2(rect.left() + 8.0, yy),
+                                pos2(text_x, yy),
                                 Align2::LEFT_TOP,
-                                label,
+                                text,
                                 egui::FontId::proportional(11.5),
                                 if is_sel {
                                     Color32::WHITE
                                 } else {
-                                    TEXT.gamma_multiply(0.85)
+                                    match kind {
+                                        Some(k) => kind_color(*k).gamma_multiply(0.9),
+                                        None => TEXT.gamma_multiply(0.85),
+                                    }
                                 },
                             );
                             yy += 14.0;
@@ -567,6 +659,16 @@ impl TheraplanApp {
             v.sort_by_key(|s| s.start);
             v
         };
+        let day_activities: Vec<Activity> = {
+            let a = self.activities.lock().unwrap();
+            let mut v: Vec<Activity> = a
+                .iter()
+                .filter(|x| x.date == selected)
+                .cloned()
+                .collect();
+            v.sort_by_key(|x| (x.start, x.title.clone()));
+            v
+        };
 
         ui.horizontal(|ui| {
             ui.label(RichText::new(format!("{}", selected.format("%d.%m"))).size(19.0).strong());
@@ -581,15 +683,20 @@ impl TheraplanApp {
         });
         ui.add_space(8.0);
 
-        if day_sessions.is_empty() {
-            if primary_button(ui, "+  Записать клиента").clicked() {
-                self.apply(Action::NewSession);
-            }
+        if day_sessions.is_empty() && day_activities.is_empty() {
+            ui.horizontal(|ui| {
+                if primary_button(ui, "+  Записать клиента").clicked() {
+                    self.apply(Action::NewSession);
+                }
+                if small_button(ui, "+ Обучение").clicked() {
+                    self.apply(Action::NewActivity);
+                }
+            });
             ui.add_space(20.0);
             ui.vertical_centered(|ui| {
                 ui.label(RichText::new("Свободный день").size(15.0).color(MUTED));
                 ui.label(
-                    RichText::new("Сессий не запланировано")
+                    RichText::new("Сессий и событий не запланировано")
                         .size(12.0)
                         .color(MUTED.gamma_multiply(0.7)),
                 );
@@ -598,7 +705,13 @@ impl TheraplanApp {
         }
 
         let mut actions: Vec<Action> = Vec::new();
-        let max_h = ui.available_height().clamp(90.0, 300.0);
+        let has_act = !day_activities.is_empty();
+        // Если есть и сессии, и события — делим высоту между двумя группами.
+        let max_h = if has_act {
+            ui.available_height().clamp(90.0, 210.0)
+        } else {
+            ui.available_height().clamp(90.0, 300.0)
+        };
         egui::ScrollArea::vertical()
             .auto_shrink(false)
             .max_height(max_h)
@@ -607,7 +720,158 @@ impl TheraplanApp {
                     session_card(ui, s, &mut actions);
                     ui.add_space(4.0);
                 }
+                if has_act {
+                    if !day_sessions.is_empty() {
+                        ui.add_space(10.0);
+                    }
+                    ui.label(RichText::new("Развитие").size(13.0).strong().color(MUTED));
+                    ui.add_space(2.0);
+                    for x in &day_activities {
+                        activity_card(ui, x, &mut actions);
+                        ui.add_space(4.0);
+                    }
+                }
             });
+        for a in actions {
+            self.apply(a);
+        }
+    }
+
+    /// Вкладка «Развитие»: обучения, интервизии и супервизии с тратами на них.
+    fn ui_development(&mut self, ui: &mut Ui) {
+        ui.label(RichText::new("Развитие").size(24.0).strong());
+        ui.label(RichText::new("обучения, интервизии и супервизии").size(12.5).color(MUTED));
+        ui.add_space(6.0);
+
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if primary_button(ui, "+  Добавить событие").clicked() {
+                self.apply(Action::NewActivity);
+            }
+        });
+        ui.add_space(6.0);
+
+        let today = Local::now().date_naive();
+        let month_start = NaiveDate::from_ymd_opt(today.year(), today.month(), 1).unwrap();
+        let month_end = if today.month() == 12 {
+            NaiveDate::from_ymd_opt(today.year() + 1, 1, 1).unwrap()
+        } else {
+            NaiveDate::from_ymd_opt(today.year(), today.month() + 1, 1).unwrap()
+        } - chrono::Duration::days(1);
+
+        let (month_n, month_spent, month_total_cost) = {
+            let a = self.activities.lock().unwrap();
+            let month: Vec<&Activity> = a
+                .iter()
+                .filter(|x| x.date >= month_start && x.date <= month_end)
+                .collect();
+            let spent: f64 = month.iter().filter(|x| x.paid).filter_map(|x| x.cost).sum();
+            let total: f64 = month.iter().filter_map(|x| x.cost).sum();
+            (month.len(), spent, total)
+        };
+
+        let (all_n, all_spent) = {
+            let a = self.activities.lock().unwrap();
+            let spent: f64 = a.iter().filter(|x| x.paid).filter_map(|x| x.cost).sum();
+            (a.len(), spent)
+        };
+        let month_due = month_total_cost - month_spent;
+
+        ui.columns(3, |c| {
+            stat_card(
+                &mut c[0],
+                "За месяц",
+                &format!("{month_n} событий · потрачено {:.0}", month_spent),
+            );
+            let due_text = if month_total_cost <= 0.005 {
+                "нет трат".to_owned()
+            } else if month_due > 0.005 {
+                format!("{:.0} из {:.0}", month_due, month_total_cost)
+            } else {
+                "всё оплачено".to_owned()
+            };
+            stat_card(&mut c[1], "Ждёт оплаты", &due_text);
+            stat_card(
+                &mut c[2],
+                "Всего",
+                &format!("{all_n} событий · потрачено {:.0}", all_spent),
+            );
+        });
+        ui.add_space(16.0);
+
+        // Фильтр по типу события.
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Показать:").size(12.5).color(MUTED));
+            if filter_chip(ui, "Все", self.act_filter.is_none()).clicked() {
+                self.act_filter = None;
+            }
+            for k in ActivityKind::all() {
+                if filter_chip(ui, k.label(), self.act_filter == Some(k)).clicked() {
+                    self.act_filter = Some(k);
+                }
+            }
+        });
+        ui.add_space(10.0);
+
+        let wanted = self.act_filter;
+        let upcoming: Vec<Activity> = {
+            let a = self.activities.lock().unwrap();
+            let mut v: Vec<Activity> = a
+                .iter()
+                .filter(|x| x.date >= today && wanted.map_or(true, |k| x.kind == k))
+                .cloned()
+                .collect();
+            v.sort_by_key(|x| (x.date, x.start, x.title.clone()));
+            v
+        };
+        let past: Vec<Activity> = {
+            let a = self.activities.lock().unwrap();
+            let mut v: Vec<Activity> = a
+                .iter()
+                .filter(|x| x.date < today && wanted.map_or(true, |k| x.kind == k))
+                .cloned()
+                .collect();
+            v.sort_by_key(|x| std::cmp::Reverse((x.date, x.start)));
+            v
+        };
+
+        if wanted.is_none() && upcoming.is_empty() && past.is_empty() {
+            if primary_button(ui, "+  Добавить событие").clicked() {
+                self.apply(Action::NewActivity);
+            }
+            ui.add_space(14.0);
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new("Пока пусто").size(15.0).color(MUTED));
+                ui.label(
+                    RichText::new(
+                        "Добавьте обучение, интервизию или супервизию — они появятся и в календаре",
+                    )
+                    .size(12.0)
+                    .color(MUTED.gamma_multiply(0.7)),
+                );
+            });
+            return;
+        }
+
+        let mut actions: Vec<Action> = Vec::new();
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            if !upcoming.is_empty() {
+                ui.label(RichText::new("Предстоящие").size(15.0).strong());
+                ui.add_space(4.0);
+                for x in &upcoming {
+                    activity_card(ui, x, &mut actions);
+                    ui.add_space(4.0);
+                }
+                ui.add_space(10.0);
+            }
+            if !past.is_empty() {
+                ui.label(RichText::new("Прошедшие").size(15.0).strong());
+                ui.add_space(4.0);
+                for x in &past {
+                    activity_card(ui, x, &mut actions);
+                    ui.add_space(4.0);
+                }
+            }
+        });
         for a in actions {
             self.apply(a);
         }
@@ -675,19 +939,67 @@ impl TheraplanApp {
             );
         }
 
+        let act_month_spent = {
+            let a = self.activities.lock().unwrap();
+            let n = a
+                .iter()
+                .filter(|x| x.date >= month_start && x.date <= month_end)
+                .count();
+            let spent: f64 = a
+                .iter()
+                .filter(|x| x.date >= month_start && x.date <= month_end && x.paid)
+                .filter_map(|x| x.cost)
+                .sum();
+            (n, spent)
+        };
+        if act_month_spent.0 > 0 {
+            stat_card(
+                ui,
+                "Развитие за месяц",
+                &format!(
+                    "{} событий · потрачено {:.0}",
+                    act_month_spent.0, act_month_spent.1
+                ),
+            );
+        }
+        if month_total_fee > 0.0 || act_month_spent.1 > 0.0 {
+            stat_card(
+                ui,
+                "Итог за месяц",
+                &format!(
+                    "{:.0} доход − {:.0} расходы = {:.0}",
+                    month_earned,
+                    act_month_spent.1,
+                    month_earned - act_month_spent.1
+                ),
+            );
+        }
+
         ui.add_space(16.0);
         ui.label(RichText::new("Ближайшие сессии").size(16.0).strong());
         ui.add_space(6.0);
 
-        let upcoming: Vec<Session> = {
+        /// Элемент списка ближайших событий: сессия или событие развития.
+        enum Upcoming {
+            Sess(Session),
+            Act(Activity),
+        }
+
+        let upcoming: Vec<(NaiveDate, Option<chrono::NaiveTime>, Upcoming)> = {
             let g = self.sessions.lock().unwrap();
-            let mut v: Vec<Session> = g
+            let a = self.activities.lock().unwrap();
+            let mut v: Vec<_> = g
                 .iter()
                 .filter(|s| s.date >= today)
-                .cloned()
+                .map(|s| (s.date, Some(s.start), Upcoming::Sess(s.clone())))
+                .chain(
+                    a.iter()
+                        .filter(|x| x.date >= today)
+                        .map(|x| (x.date, x.start, Upcoming::Act(x.clone()))),
+                )
                 .collect();
-            v.sort_by_key(|s| (s.date, s.start));
-            v.truncate(10);
+            v.sort_by_key(|(d, t, _)| (*d, *t));
+            v.truncate(12);
             v
         };
 
@@ -695,28 +1007,59 @@ impl TheraplanApp {
             ui.label(RichText::new("Пока ничего не запланировано").color(MUTED));
         } else {
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                for s in &upcoming {
-                    ui.horizontal(|ui| {
-                        let d = (s.date - today).num_days();
-                        let day_label = match d {
-                            0 => "сегодня".to_owned(),
-                            1 => "завтра".to_owned(),
-                            _ => format!(
-                                "{} ({})",
-                                s.date.format("%d.%m"),
-                                WEEKDAYS[s.date.weekday().num_days_from_monday() as usize]
-                            ),
-                        };
-                        ui.label(
-                            RichText::new(format!("{} {}", s.start.format("%H:%M"), day_label))
-                                .size(14.0)
-                                .strong()
-                                .color(ACCENT),
-                        );
-                        ui.label(RichText::new(&s.client).size(14.0));
-                        ui.label(RichText::new(s.kind.label()).size(12.0).color(MUTED));
-                    });
-                    ui.add_space(2.0);
+                for (_, _, item) in &upcoming {
+                    match item {
+                        Upcoming::Sess(s) => {
+                            ui.horizontal(|ui| {
+                                let d = (s.date - today).num_days();
+                                let day_label = match d {
+                                    0 => "сегодня".to_owned(),
+                                    1 => "завтра".to_owned(),
+                                    _ => format!(
+                                        "{} ({})",
+                                        s.date.format("%d.%m"),
+                                        WEEKDAYS[s.date.weekday().num_days_from_monday() as usize]
+                                    ),
+                                };
+                                ui.label(
+                                    RichText::new(format!("{} {}", s.start.format("%H:%M"), day_label))
+                                        .size(14.0)
+                                        .strong()
+                                        .color(ACCENT),
+                                );
+                                ui.label(RichText::new(&s.client).size(14.0));
+                                ui.label(RichText::new(s.kind.label()).size(12.0).color(MUTED));
+                            });
+                            ui.add_space(2.0);
+                        }
+                        Upcoming::Act(x) => {
+                            ui.horizontal(|ui| {
+                                let d = (x.date - today).num_days();
+                                let day_label = match d {
+                                    0 => "сегодня".to_owned(),
+                                    1 => "завтра".to_owned(),
+                                    _ => format!(
+                                        "{} ({})",
+                                        x.date.format("%d.%m"),
+                                        WEEKDAYS[x.date.weekday().num_days_from_monday() as usize]
+                                    ),
+                                };
+                                let time_label = x
+                                    .start
+                                    .map(|t| t.format("%H:%M").to_string())
+                                    .unwrap_or_else(|| "весь день".to_owned());
+                                ui.label(
+                                    RichText::new(format!("{} {}", time_label, day_label))
+                                        .size(14.0)
+                                        .strong()
+                                        .color(kind_color(x.kind)),
+                                );
+                                ui.label(RichText::new(&x.title).size(14.0));
+                                ui.label(RichText::new(x.kind.label()).size(12.0).color(MUTED));
+                            });
+                            ui.add_space(2.0);
+                        }
+                    }
                 }
             });
         }
@@ -841,6 +1184,9 @@ impl TheraplanApp {
                     if small_button(ui, "Экспорт в CSV").clicked() {
                         actions.push(Action::Export);
                     }
+                    if small_button(ui, "Экспорт CSV развития").clicked() {
+                        actions.push(Action::ExportActivities);
+                    }
                 });
                 ui.add_space(8.0);
                 ui.separator();
@@ -884,9 +1230,6 @@ impl TheraplanApp {
         match action {
             Action::NewSession => {
                 self.draft = Some(Draft::new(self.selected, self.settings.default_reminder_min));
-            }
-            Action::Cancel => {
-                self.draft = None;
             }
             Action::Save => {
                 let Some(d) = self.draft.take() else { return };
@@ -1067,6 +1410,69 @@ impl TheraplanApp {
                     self.draft = Some(d);
                 }
             }
+            Action::NewActivity => {
+                self.draft_activity = Some(ActivityDraft::new(
+                    self.selected,
+                    self.settings.default_reminder_min,
+                ));
+            }
+            Action::Cancel => {
+                self.draft = None;
+                self.draft_activity = None;
+            }
+            Action::SaveActivity => {
+                let Some(d) = self.draft_activity.take() else { return };
+                let was_new = d.editing_id.is_none();
+                let id = d.editing_id.unwrap_or(self.next_id);
+                match d.build(id) {
+                    Ok(x) => {
+                        let date = x.date;
+                        self.upsert_activity(x, was_new);
+                        self.selected = date;
+                        self.view_year = date.year();
+                        self.view_month = date.month();
+                        self.toast("Сохранено");
+                    }
+                    Err(e) => {
+                        self.draft_activity = Some(d);
+                        self.toast_err(e);
+                    }
+                }
+            }
+            Action::ToggleActivityPaid(id) => {
+                let mut a = self.activities.lock().unwrap();
+                if let Some(x) = a.iter_mut().find(|x| x.id == id) {
+                    x.paid = !x.paid;
+                    storage::save_activities(&a);
+                }
+            }
+            Action::EditActivity(id) => {
+                let g = self.activities.lock().unwrap();
+                if let Some(x) = g.iter().find(|x| x.id == id) {
+                    self.draft_activity = Some(ActivityDraft::from_activity(x));
+                }
+            }
+            Action::DeleteActivity(id) => {
+                let removed = {
+                    let mut a = self.activities.lock().unwrap();
+                    let before = a.len();
+                    a.retain(|x| x.id != id);
+                    if a.len() != before {
+                        storage::save_activities(&a);
+                    }
+                    before - a.len()
+                };
+                if removed > 0 {
+                    self.toast("Событие удалено");
+                }
+            }
+            Action::ExportActivities => {
+                let csv_path = storage::export_activities_csv(&self.activities.lock().unwrap());
+                match csv_path {
+                    Some(p) => self.toast(format!("Экспортировано: {}", p.display())),
+                    None => self.toast_err("Не удалось записать CSV"),
+                }
+            }
             Action::Export => {
                 let csv_path = storage::export_csv(&self.sessions.lock().unwrap());
                 match csv_path {
@@ -1088,6 +1494,23 @@ impl TheraplanApp {
             }
             g.sort_by_key(|x| (x.date, x.start));
             storage::save_sessions(&g);
+        }
+        if was_new {
+            self.next_id += 1;
+        }
+    }
+
+    /// Добавить или заменить событие развития и сохранить на диск.
+    fn upsert_activity(&mut self, x: Activity, was_new: bool) {
+        {
+            let mut a = self.activities.lock().unwrap();
+            if let Some(pos) = a.iter().position(|y| y.id == x.id) {
+                a[pos] = x;
+            } else {
+                a.push(x);
+            }
+            a.sort_by_key(|y| (y.date, y.start, y.title.clone()));
+            storage::save_activities(&a);
         }
         if was_new {
             self.next_id += 1;
@@ -1603,6 +2026,157 @@ impl TheraplanApp {
         }
     }
 
+    /// Окно формы события развития: обучение, интервизия или супервизия.
+    fn draft_activity_window(&mut self, ctx: &egui::Context) {
+        if self.draft_activity.is_none() {
+            return;
+        }
+        let title = self.draft_activity.as_ref().unwrap().title().to_owned();
+        let mut open = true;
+        let mut action: Option<Action> = None;
+
+        egui::Window::new(RichText::new(title).size(18.0).strong())
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .min_width(440.0)
+            .show(ctx, |ui| {
+                let d = self.draft_activity.as_mut().unwrap();
+
+                ui.columns(2, |c| {
+                    c[0].label(RichText::new("Тип события").size(12.5).color(MUTED));
+                    egui::ComboBox::from_id_salt("act_kind")
+                        .selected_text(d.kind.label().to_owned())
+                        .show_ui(&mut c[0], |ui| {
+                            for k in ActivityKind::all() {
+                                ui.selectable_value(&mut d.kind, k, k.label().to_owned());
+                            }
+                        });
+
+                    c[1].label(RichText::new("Дата").size(12.5).color(MUTED));
+                    c[1].horizontal(|ui| {
+                        if small_button(ui, "‹").clicked() {
+                            d.date -= chrono::Duration::days(1);
+                        }
+                        ui.label(d.date.format("%d.%m.%Y").to_string());
+                        if small_button(ui, "›").clicked() {
+                            d.date += chrono::Duration::days(1);
+                        }
+                    });
+                });
+                ui.add_space(8.0);
+
+                ui.label(RichText::new("Название").size(12.5).color(MUTED));
+                ui.add(
+                    egui::TextEdit::singleline(&mut d.title)
+                        .hint_text("Например: курс КПТ, группа интервизии, супервизия у И. И.")
+                        .desired_width(f32::INFINITY),
+                );
+                ui.add_space(8.0);
+
+                ui.columns(2, |c| {
+                    c[0].horizontal(|ui| {
+                        if ui.checkbox(&mut d.with_time, "Указать время").changed() {
+                            if d.with_time && d.time_str.trim().is_empty() {
+                                d.time_str = "18:00".to_owned();
+                            }
+                        }
+                    });
+                    c[1].vertical(|ui| {
+                        if d.with_time {
+                            ui.label(RichText::new("Начало и длительность").size(12.5).color(MUTED));
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut d.time_str)
+                                        .hint_text("ЧЧ:ММ")
+                                        .desired_width(70.0),
+                                );
+                                egui::ComboBox::from_id_salt("act_dur")
+                                    .selected_text(format!("{} мин", d.duration_min))
+                                    .show_ui(ui, |ui| {
+                                        for x in ACTIVITY_DURATIONS {
+                                            ui.selectable_value(
+                                                &mut d.duration_min,
+                                                *x,
+                                                format!("{} мин", x),
+                                            );
+                                        }
+                                    });
+                            });
+                        } else {
+                            ui.label(RichText::new("Событие на весь день").size(12.5).color(MUTED));
+                        }
+                    });
+                });
+                ui.add_space(8.0);
+
+                ui.columns(2, |c| {
+                    c[0].label(RichText::new("Стоимость (трата)").size(12.5).color(MUTED));
+                    c[0].add(
+                        egui::TextEdit::singleline(&mut d.cost_str)
+                            .hint_text("не указана")
+                            .desired_width(110.0),
+                    );
+
+                    c[1].label(RichText::new("Оплата").size(12.5).color(MUTED));
+                    c[1].add(egui::Checkbox::new(&mut d.paid, "Оплачено"));
+                });
+                ui.add_space(8.0);
+
+                if d.with_time {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Напоминание").size(12.5).color(MUTED));
+                        egui::ComboBox::from_id_salt("act_rem")
+                            .selected_text(reminder_text(d.reminder_min))
+                            .show_ui(ui, |ui| {
+                                for r in [0, 5, 15, 30, 60] {
+                                    ui.selectable_value(
+                                        &mut d.reminder_min,
+                                        r,
+                                        reminder_text(r),
+                                    );
+                                }
+                            });
+                        ui.label(
+                            RichText::new(
+                                "Напоминание приходит до начала события, как у сессий",
+                            )
+                            .size(12.0)
+                            .color(MUTED),
+                        );
+                    });
+                    ui.add_space(8.0);
+                }
+
+                ui.label(RichText::new("Заметка").size(12.5).color(MUTED));
+                ui.add(
+                    egui::TextEdit::multiline(&mut d.note)
+                        .hint_text("Тема, организатор, ссылка на материалы…")
+                        .desired_width(f32::INFINITY)
+                        .desired_rows(2),
+                );
+
+                ui.add_space(12.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if primary_button(ui, "Сохранить").clicked() {
+                        action = Some(Action::SaveActivity);
+                    }
+                    if small_button(ui, "Отмена").clicked() {
+                        action = Some(Action::Cancel);
+                    }
+                });
+            });
+
+        if !open {
+            self.draft_activity = None;
+            return;
+        }
+        if let Some(a) = action {
+            self.apply(a);
+        }
+    }
+
     /// Небольшое окно о программе: автор, сайт и лицензия с атрибуцией.
     fn about_window(&mut self, ctx: &egui::Context) {
         if !self.about_open {
@@ -1766,6 +2340,98 @@ fn session_card(ui: &mut Ui, s: &Session, actions: &mut Vec<Action>) {
                 }
             });
         });
+}
+
+fn activity_card(ui: &mut Ui, a: &Activity, actions: &mut Vec<Action>) {
+    egui::Frame::none()
+        .fill(SURFACE)
+        .rounding(Rounding::same(12.0))
+        .inner_margin(egui::Margin::same(14.0))
+        .outer_margin(egui::Margin::symmetric(0.0, 6.0))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(a.date.format("%d.%m").to_string()).size(18.0).strong());
+                match (a.start, a.end_time()) {
+                    (Some(start), Some(end)) => {
+                        ui.label(
+                            RichText::new(format!(
+                                "{}–{}",
+                                start.format("%H:%M"),
+                                end.format("%H:%M")
+                            ))
+                            .size(13.0)
+                            .color(MUTED),
+                        );
+                    }
+                    (Some(start), None) => {
+                        ui.label(
+                            RichText::new(format!("с {}", start.format("%H:%M")))
+                                .size(13.0)
+                                .color(MUTED),
+                        );
+                    }
+                    _ => {
+                        ui.label(RichText::new("весь день").size(13.0).color(MUTED));
+                    }
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if let Some(cost) = a.cost {
+                        ui.label(
+                            RichText::new(format!("{:.0}", cost))
+                                .size(13.0)
+                                .color(if a.paid { GREEN } else { AMBER }),
+                        );
+                    }
+                    kind_chip(ui, a.kind);
+                });
+            });
+            ui.add_space(2.0);
+            ui.label(RichText::new(&a.title).size(15.0).strong());
+            if !a.note.is_empty() {
+                ui.label(RichText::new(&a.note).size(12.5).color(MUTED));
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let paid_label = if a.paid { "Оплачено ✓" } else { "Оплата" };
+                if small_button(ui, paid_label).clicked() {
+                    actions.push(Action::ToggleActivityPaid(a.id));
+                }
+                if small_button(ui, "Изменить").clicked() {
+                    actions.push(Action::EditActivity(a.id));
+                }
+                if small_button(ui, "Удалить").clicked() {
+                    actions.push(Action::DeleteActivity(a.id));
+                }
+            });
+        });
+}
+
+/// Чип типа события развития в цвете этого типа.
+fn kind_chip(ui: &mut Ui, kind: ActivityKind) {
+    egui::Frame::none()
+        .fill(kind_soft(kind))
+        .rounding(Rounding::same(8.0))
+        .inner_margin(egui::Margin::symmetric(8.0, 3.0))
+        .show(ui, |ui| {
+            ui.label(RichText::new(kind.label()).size(11.5).color(kind_color(kind)));
+        });
+}
+
+/// Капсула-фильтр списка развития.
+fn filter_chip(ui: &mut Ui, text: &str, selected: bool) -> egui::Response {
+    let fill = if selected { ACCENT_SOFT } else { SURFACE };
+    ui.add(
+        egui::Button::new(
+            RichText::new(text).size(12.0).color(if selected {
+                Color32::WHITE
+            } else {
+                MUTED
+            }),
+        )
+        .fill(fill)
+        .rounding(Rounding::same(16.0))
+        .min_size(Vec2::new(0.0, 26.0)),
+    )
 }
 
 fn chip(ui: &mut Ui, text: &str) {
