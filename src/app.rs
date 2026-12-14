@@ -41,8 +41,23 @@ enum Action {
     Delete(u64),
     DeleteOne(u64),
     DeleteSeries(u64),
+    /// Удалить записи серии начиная с даты (включительно).
+    DeleteSeriesFrom(u64, NaiveDate),
+    /// Открыть подтверждение «Удалить историю».
+    DeleteHistory,
+    /// Удалить все записи до сегодняшнего дня.
+    DeleteHistoryConfirm,
     Edit(u64),
     NewSession,
+}
+
+/// Правка записи серии: оригинал и новая версия ждут выбора области применения.
+#[derive(Clone)]
+struct SeriesEdit {
+    id: u64,
+    series_id: u64,
+    orig: Session,
+    new: Session,
 }
 
 pub struct TheraplanApp {
@@ -65,6 +80,10 @@ pub struct TheraplanApp {
     about_open: bool,
     /// Окно выбора при удалении записи из серии: (id записи, id серии).
     delete_prompt: Option<(u64, u64)>,
+    /// Окно выбора области правки записи серии.
+    series_edit: Option<SeriesEdit>,
+    /// Окно подтверждения «Удалить историю».
+    history_confirm: bool,
 }
 
 /// Общее состояние, живущее дольше окна: сессии, флажки настроек и
@@ -129,6 +148,8 @@ impl TheraplanApp {
             next_id,
             about_open: false,
             delete_prompt: None,
+            series_edit: None,
+            history_confirm: false,
         };
         app
     }
@@ -212,6 +233,8 @@ impl eframe::App for TheraplanApp {
         self.draft_window(ctx);
         self.about_window(ctx);
         self.delete_series_window(ctx);
+        self.series_edit_window(ctx);
+        self.delete_history_window(ctx);
         self.toast_bar(ctx);
     }
 }
@@ -819,6 +842,18 @@ impl TheraplanApp {
                         actions.push(Action::Export);
                     }
                 });
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("Удалить историю: уберёт все записи до сегодняшнего дня,                                    включая прошедшие встречи серий. Будущие встречи не затрагиваются.")
+                        .size(12.0)
+                        .color(MUTED),
+                );
+                ui.add_space(6.0);
+                if small_button(ui, "Удалить историю…").clicked() {
+                    actions.push(Action::DeleteHistory);
+                }
             });
 
         egui::Frame::none()
@@ -862,12 +897,54 @@ impl TheraplanApp {
                     let sid = d.editing_id.unwrap_or(self.next_id);
                     match d.build(sid) {
                         Ok(s) => {
-                            let date = s.date;
-                            self.upsert(s, is_new);
-                            self.selected = date;
-                            self.view_year = date.year();
-                            self.view_month = date.month();
-                            self.toast("Сохранено");
+                            // Редактирование существующей записи: сохраняем привязку к серии.
+                            let orig = if is_new {
+                                None
+                            } else {
+                                self.sessions.lock().unwrap().iter().find(|x| x.id == sid).cloned()
+                            };
+                            let mut s = s;
+                            if let Some(orig) = &orig {
+                                s.series = orig.series;
+                                s.repeat = orig.repeat;
+                            }
+                            match orig {
+                                Some(orig) if orig.series.is_some() => {
+                                    let series_id = orig.series.unwrap();
+                                    let count = self
+                                        .sessions
+                                        .lock()
+                                        .unwrap()
+                                        .iter()
+                                        .filter(|x| x.series == Some(series_id))
+                                        .count();
+                                    if count <= 1 {
+                                        // От серии осталась одна запись — правим как обычную.
+                                        let date = s.date;
+                                        self.upsert(s, is_new);
+                                        self.selected = date;
+                                        self.view_year = date.year();
+                                        self.view_month = date.month();
+                                        self.toast("Сохранено");
+                                    } else {
+                                        // Запись остаётся в серии: выбираем область правки.
+                                        self.series_edit = Some(SeriesEdit {
+                                            id: sid,
+                                            series_id,
+                                            orig,
+                                            new: s,
+                                        });
+                                    }
+                                }
+                                _ => {
+                                    let date = s.date;
+                                    self.upsert(s, is_new);
+                                    self.selected = date;
+                                    self.view_year = date.year();
+                                    self.view_month = date.month();
+                                    self.toast("Сохранено");
+                                }
+                            }
                         }
                         Err(e) => {
                             self.draft = Some(d);
@@ -926,10 +1003,27 @@ impl TheraplanApp {
                 }
             }
             Action::DeleteSeries(sid) => {
+                // Исторические записи серии (дата в прошлом) не трогаем:
+                // их удаляют по одной или через «Удалить историю» в настройках.
+                let today = Local::now().date_naive();
                 let removed = {
                     let mut g = self.sessions.lock().unwrap();
                     let before = g.len();
-                    g.retain(|s| s.series != Some(sid));
+                    g.retain(|s| !(s.series == Some(sid) && s.date >= today));
+                    if g.len() != before {
+                        storage::save_sessions(&g);
+                    }
+                    before - g.len()
+                };
+                if removed > 0 {
+                    self.toast(format!("Удалено записей: {removed} (история серии сохранена)"));
+                }
+            }
+            Action::DeleteSeriesFrom(sid, from) => {
+                let removed = {
+                    let mut g = self.sessions.lock().unwrap();
+                    let before = g.len();
+                    g.retain(|s| !(s.series == Some(sid) && s.date >= from));
                     if g.len() != before {
                         storage::save_sessions(&g);
                     }
@@ -939,10 +1033,38 @@ impl TheraplanApp {
                     self.toast(format!("Удалено записей: {removed}"));
                 }
             }
+            Action::DeleteHistory => {
+                self.history_confirm = true;
+            }
+            Action::DeleteHistoryConfirm => {
+                self.history_confirm = false;
+                let today = Local::now().date_naive();
+                let removed = {
+                    let mut g = self.sessions.lock().unwrap();
+                    let before = g.len();
+                    g.retain(|s| s.date >= today);
+                    if g.len() != before {
+                        storage::save_sessions(&g);
+                    }
+                    before - g.len()
+                };
+                if removed > 0 {
+                    self.toast(format!("История удалена: записей {removed}"));
+                } else {
+                    self.toast("Исторических записей нет");
+                }
+            }
             Action::Edit(id) => {
                 let g = self.sessions.lock().unwrap();
                 if let Some(s) = g.iter().find(|s| s.id == id) {
-                    self.draft = Some(Draft::from_session(s));
+                    let mut d = Draft::from_session(s);
+                    if let Some(series_id) = s.series {
+                        let count = g.iter().filter(|x| x.series == Some(series_id)).count();
+                        if count > 1 {
+                            d.series_hint = Some(count);
+                        }
+                    }
+                    self.draft = Some(d);
                 }
             }
             Action::Export => {
@@ -1029,9 +1151,11 @@ impl TheraplanApp {
         self.toast(msg);
     }
 
-    /// Выбор объёма удаления: одна запись серии или вся серия целиком.
-    fn delete_series_window(&mut self, ctx: &egui::Context) {
-        let Some((id, series_id)) = self.delete_prompt else { return };
+    /// Выбор области правки записи серии: только эта встреча или вся серия.
+    /// Правка никогда не отвязывает запись от серии — серия сохраняет свою структуру.
+    fn series_edit_window(&mut self, ctx: &egui::Context) {
+        let Some(se) = self.series_edit.clone() else { return };
+        let series_id = se.series_id;
         let count = self
             .sessions
             .lock()
@@ -1039,6 +1163,203 @@ impl TheraplanApp {
             .iter()
             .filter(|s| s.series == Some(series_id))
             .count();
+        let mut apply_one = false;
+        let mut apply_all = false;
+        let mut open = true;
+
+        egui::Window::new(RichText::new("Изменить повторяющуюся запись").size(16.0).strong())
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .min_width(400.0)
+            .show(ctx, |ui| {
+                ui.vertical(|ui| {
+                    ui.label(format!(
+                        "Эта запись входит в серию повторяющихся встреч (всего {count})."
+                    ));
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(
+                            "Клиент, время, длительность и стоимость применяются ко всей серии; \
+                             заметка — только к этой встрече.",
+                        )
+                        .size(12.0)
+                        .color(MUTED),
+                    );
+                    ui.add_space(10.0);
+                    if ui
+                        .add_sized(
+                            [ui.available_width(), 32.0],
+                            egui::Button::new("Изменить всю серию"),
+                        )
+                        .clicked()
+                    {
+                        apply_all = true;
+                    }
+                    ui.add_space(4.0);
+                    if ui
+                        .add_sized(
+                            [ui.available_width(), 32.0],
+                            egui::Button::new("Изменить только эту встречу"),
+                        )
+                        .clicked()
+                    {
+                        apply_one = true;
+                    }
+                    ui.add_space(4.0);
+                    if ui
+                        .add_sized([ui.available_width(), 26.0], egui::Button::new("Отмена"))
+                        .clicked()
+                    {
+                        apply_all = false;
+                        apply_one = false;
+                    }
+                });
+            });
+
+        if !open || (!apply_all && !apply_one) {
+            if !open {
+                self.series_edit = None;
+            }
+            return;
+        }
+        self.series_edit = None;
+        let today = Local::now().date_naive();
+        {
+            let mut g = self.sessions.lock().unwrap();
+            if apply_one {
+                if let Some(pos) = g.iter().position(|x| x.id == se.id) {
+                    g[pos] = se.new.clone();
+                }
+            } else {
+                // Сдвиг даты: только если редактировали будущую запись и дата поменялась.
+                let delta = if se.new.date != se.orig.date && se.orig.date >= today {
+                    Some(se.new.date - se.orig.date)
+                } else {
+                    None
+                };
+                for s in g.iter_mut() {
+                    if s.series != Some(series_id) {
+                        continue;
+                    }
+                    if s.id == se.id {
+                        // Редактируемая встреча получает новую версию целиком.
+                        *s = se.new.clone();
+                        continue;
+                    }
+                    let old_date = s.date;
+                    crate::model::apply_series_edit(s, &se.new, false, today);
+                    if let Some(d) = delta {
+                        if old_date >= se.orig.date {
+                            s.date = s.date + d;
+                        }
+                    }
+                }
+            }
+            g.sort_by_key(|x| (x.date, x.start));
+            storage::save_sessions(&g);
+        }
+        let nd = se.new.date;
+        self.selected = nd;
+        self.view_year = nd.year();
+        self.view_month = nd.month();
+        if apply_one {
+            self.toast("Запись обновлена");
+        } else {
+            self.toast(format!("Серия обновлена: встреч {count}"));
+        }
+    }
+
+    /// Подтверждение «Удалить историю»: все записи до сегодняшнего дня.
+    fn delete_history_window(&mut self, ctx: &egui::Context) {
+        if !self.history_confirm {
+            return;
+        }
+        let today = Local::now().date_naive();
+        let n = self
+            .sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|s| s.date < today)
+            .count();
+        let mut action: Option<Action> = None;
+        let mut open = true;
+
+        egui::Window::new(RichText::new("Удалить историю").size(16.0).strong())
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .min_width(380.0)
+            .show(ctx, |ui| {
+                ui.vertical(|ui| {
+                    if n == 0 {
+                        ui.label("Записей до сегодняшнего дня нет.");
+                    } else {
+                        ui.label(format!(
+                            "Удалить все записи до сегодняшнего дня (всего {n})?"
+                        ));
+                        ui.label(
+                            RichText::new("Будущие встречи и записи на сегодня не затрагиваются.")
+                                .size(12.0)
+                                .color(MUTED),
+                        );
+                    }
+                    ui.add_space(8.0);
+                    if n > 0
+                        && ui
+                            .add_sized(
+                                [ui.available_width(), 32.0],
+                                egui::Button::new(format!("Удалить записи: {n}")),
+                            )
+                            .clicked()
+                    {
+                        action = Some(Action::DeleteHistoryConfirm);
+                    }
+                    ui.add_space(4.0);
+                    if ui
+                        .add_sized([ui.available_width(), 26.0], egui::Button::new("Отмена"))
+                        .clicked()
+                    {
+                        self.history_confirm = false;
+                    }
+                });
+            });
+
+        if !open {
+            self.history_confirm = false;
+            return;
+        }
+        if let Some(a) = action {
+            self.apply(a);
+        }
+    }
+
+    /// Выбор объёма удаления: одна запись серии, эта и последующие или будущие серии целиком.
+    fn delete_series_window(&mut self, ctx: &egui::Context) {
+        let Some((id, series_id)) = self.delete_prompt else { return };
+        let today = Local::now().date_naive();
+        let clicked_date = self
+            .sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|s| s.id == id)
+            .map(|s| s.date);
+        let (count, future_count, from_count) = {
+            let g = self.sessions.lock().unwrap();
+            let c = g.iter().filter(|s| s.series == Some(series_id)).count();
+            let f = g
+                .iter()
+                .filter(|s| s.series == Some(series_id) && s.date >= today)
+                .count();
+            let m = clicked_date
+                .map(|d| g.iter().filter(|s| s.series == Some(series_id) && s.date >= d).count())
+                .unwrap_or(0);
+            (c, f, m)
+        };
         let mut action: Option<Action> = None;
         let mut open = true;
 
@@ -1050,6 +1371,7 @@ impl TheraplanApp {
             .min_width(380.0)
             .show(ctx, |ui| {
                 ui.vertical(|ui| {
+                    let hist = count - future_count;
                     ui.label(format!(
                         "Эта запись входит в серию повторяющихся встреч (всего {count})."
                     ));
@@ -1065,12 +1387,30 @@ impl TheraplanApp {
                         action = Some(Action::DeleteOne(id));
                     }
                     ui.add_space(4.0);
-                    if ui
-                        .add_sized(
-                            [ui.available_width(), 32.0],
-                            egui::Button::new(format!("Удалить всю серию ({count})")),
-                        )
-                        .clicked()
+                    if let Some(d) = clicked_date {
+                        if from_count > 1
+                            && ui
+                                .add_sized(
+                                    [ui.available_width(), 32.0],
+                                    egui::Button::new(format!("Удалить эту и последующие ({from_count})")),
+                                )
+                                .clicked()
+                            {
+                                action = Some(Action::DeleteSeriesFrom(series_id, d));
+                            }
+                    }
+                    ui.add_space(4.0);
+                    // «Вся серия» не удаляет историю: она останется, когда клик по прошлой записи.
+                    if future_count > 0 && clicked_date.map_or(true, |d| d < today)
+                        && ui
+                            .add_sized(
+                                [ui.available_width(), 32.0],
+                                egui::Button::new(format!(
+                                    "Удалить серию ({future_count} будущих{})",
+                                    if hist > 0 { ", история останется" } else { "" }
+                                )),
+                            )
+                            .clicked()
                     {
                         action = Some(Action::DeleteSeries(series_id));
                     }
@@ -1111,7 +1451,24 @@ impl TheraplanApp {
             .show(ctx, |ui| {
                 let d = self.draft.as_mut().unwrap();
 
-                ui.add_space(2.0);
+                if let Some(n) = d.series_hint {
+                    egui::Frame::none()
+                        .fill(ACCENT_SOFT)
+                        .rounding(Rounding::same(8.0))
+                        .inner_margin(egui::Margin::same(10.0))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Запись входит в серию из {n} встреч. \
+                                     После сохранения можно применить изменения ко всей серии \
+                                     или только к этой встрече."
+                                ))
+                                .size(12.0)
+                                .color(ACCENT),
+                            );
+                        });
+                    ui.add_space(8.0);
+                }
                 ui.label(RichText::new("Клиент").size(12.5).color(MUTED));
                 ui.add(
                     egui::TextEdit::singleline(&mut d.client)

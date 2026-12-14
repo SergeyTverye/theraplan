@@ -138,6 +138,8 @@ pub struct Draft {
     pub repeat: Option<RepeatKind>,
     /// Дата, до которой создаются повторяющиеся встречи.
     pub repeat_until: NaiveDate,
+    /// Подсказка формы: редактируемая запись входит в серию из N встреч.
+    pub series_hint: Option<usize>,
 }
 
 impl Draft {
@@ -155,6 +157,7 @@ impl Draft {
             reminder_min,
             repeat: None,
             repeat_until: date + chrono::Duration::days(90),
+            series_hint: None,
         }
     }
 
@@ -172,6 +175,7 @@ impl Draft {
             reminder_min: s.reminder_min,
             repeat: None,
             repeat_until: s.date + chrono::Duration::days(90),
+            series_hint: None,
         }
     }
 
@@ -277,6 +281,30 @@ pub fn repeat_dates(d: &Draft) -> Vec<NaiveDate> {
     dates
 }
 
+/// Применить правку встречи к записи серии.
+///
+/// `new` — новая версия записи из формы редактирования, `is_target` — это та запись,
+/// которую редактировали. Правила:
+/// - имя клиента и формат (онлайн/очно) обновляются у всех записей серии, включая прошлые;
+/// - время начала, длительность, стоимость и напоминание обновляются только у текущих
+///   и будущих встреч — исторические остаются как прошли;
+/// - заметка и дата меняются только у редактируемой записи;
+/// - отметка «оплачено» и флаг отправленного напоминания не затрагиваются.
+pub fn apply_series_edit(s: &mut Session, new: &Session, is_target: bool, today: NaiveDate) {
+    s.client = new.client.clone();
+    s.kind = new.kind;
+    if s.date >= today {
+        s.start = new.start;
+        s.duration_min = new.duration_min;
+        s.fee = new.fee;
+        s.reminder_min = new.reminder_min;
+    }
+    if is_target {
+        s.note = new.note.clone();
+        s.date = new.date;
+    }
+}
+
 fn trim_fee(f: f64) -> String {
     if (f - f.round()).abs() < 0.005 {
         format!("{}", f.round() as i64)
@@ -357,6 +385,73 @@ mod tests {
                 NaiveDate::from_ymd_opt(2027, 4, 30).unwrap(),
             ]
         );
+    }
+
+    fn sess(id: u64, date: NaiveDate, start_h: u32) -> Session {
+        let mut s = draft_with("10:00", "1500", "Анна").build(id).unwrap();
+        s.date = date;
+        s.start = NaiveTime::from_hms_opt(start_h, 0, 0).unwrap();
+        s
+    }
+
+    #[test]
+    fn series_edit_updates_client_and_kind_everywhere() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 14).unwrap();
+        let past = sess(1, NaiveDate::from_ymd_opt(2026, 12, 7).unwrap(), 10);
+        let fut = sess(2, NaiveDate::from_ymd_opt(2026, 12, 21).unwrap(), 10);
+        let mut new = sess(2, NaiveDate::from_ymd_opt(2026, 12, 21).unwrap(), 10);
+        new.client = "Анна П.".to_owned();
+        new.kind = SessionKind::Offline;
+        new.note = "перенос".to_owned();
+
+        let mut p = past.clone();
+        apply_series_edit(&mut p, &new, false, today);
+        assert_eq!(p.client, "Анна П.");
+        assert_eq!(p.kind, SessionKind::Offline);
+        assert_eq!(p.start, past.start);
+        assert_eq!(p.fee, past.fee);
+        assert_eq!(p.note, "");
+
+        let mut f = fut.clone();
+        apply_series_edit(&mut f, &new, false, today);
+        assert_eq!(f.client, "Анна П.");
+        assert_eq!(f.kind, SessionKind::Offline);
+        assert_eq!(f.start, new.start);
+        assert_eq!(f.fee, new.fee);
+        assert_eq!(f.note, "");
+    }
+
+    #[test]
+    fn series_edit_moves_note_and_date_only_for_target() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 14).unwrap();
+        let fut = sess(2, NaiveDate::from_ymd_opt(2026, 12, 21).unwrap(), 10);
+        let mut new = sess(2, NaiveDate::from_ymd_opt(2026, 12, 23).unwrap(), 11);
+        new.note = "тема: границы".to_owned();
+
+        let mut target = fut.clone();
+        apply_series_edit(&mut target, &new, true, today);
+        assert_eq!(target.date, new.date);
+        assert_eq!(target.note, new.note);
+
+        let mut other = fut.clone();
+        apply_series_edit(&mut other, &new, false, today);
+        assert_eq!(other.date, fut.date);
+        assert_eq!(other.note, "");
+    }
+
+    #[test]
+    fn series_edit_keeps_paid_and_reminder_state() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 14).unwrap();
+        let mut fut = sess(2, NaiveDate::from_ymd_opt(2026, 12, 21).unwrap(), 10);
+        fut.paid = true;
+        fut.reminder_sent = true;
+        let new = sess(2, NaiveDate::from_ymd_opt(2026, 12, 21).unwrap(), 10);
+
+        let mut s = fut.clone();
+        apply_series_edit(&mut s, &new, true, today);
+        assert!(s.paid);
+        assert!(s.reminder_sent);
+        assert_eq!(s.reminder_min, new.reminder_min);
     }
 
     #[test]
