@@ -1273,6 +1273,10 @@ impl TheraplanApp {
                             if let Some(orig) = &orig {
                                 s.series = orig.series;
                                 s.repeat = orig.repeat;
+                                if s.date == orig.date && s.start == orig.start {
+                                    // Без переноса времени напоминание не повторяется.
+                                    s.reminder_sent = orig.reminder_sent;
+                                }
                             }
                             match orig {
                                 Some(orig) if orig.series.is_some() => {
@@ -1463,6 +1467,10 @@ impl TheraplanApp {
                         if let Some(orig) = &orig {
                             x.series = orig.series;
                             x.repeat = orig.repeat;
+                            if x.date == orig.date && x.start == orig.start {
+                                // Без переноса времени напоминание не повторяется.
+                                x.reminder_sent = orig.reminder_sent;
+                            }
                         }
                         match orig {
                             Some(orig) if orig.series.is_some() => {
@@ -1785,6 +1793,7 @@ impl TheraplanApp {
             .count();
         let mut apply_one = false;
         let mut apply_all = false;
+        let mut cancel = false;
         let mut open = true;
 
         egui::Window::new(RichText::new("Изменить повторяющееся событие").size(16.0).strong())
@@ -1801,8 +1810,10 @@ impl TheraplanApp {
                     ui.add_space(4.0);
                     ui.label(
                         RichText::new(
-                            "Название, время, длительность и стоимость применяются ко всей серии; \
-                             заметка — только к этому событию.",
+                            "Название, время и длительность применяются ко всей серии; \
+                             заметка — только к этому событию. Стоимость меняется только \
+                             у неоплаченных записей. При переносе времени напоминание \
+                             сработает заново по новому времени.",
                         )
                         .size(12.0)
                         .color(MUTED),
@@ -1832,25 +1843,29 @@ impl TheraplanApp {
                         .add_sized([ui.available_width(), 26.0], egui::Button::new("Отмена"))
                         .clicked()
                     {
-                        apply_all = false;
-                        apply_one = false;
+                        cancel = true;
                     }
                 });
             });
 
-        if !open || (!apply_all && !apply_one) {
-            if !open {
-                self.activity_series_edit = None;
-            }
+        if !open || cancel {
+            self.activity_series_edit = None;
             return;
         }
         self.activity_series_edit = None;
         let today = Local::now().date_naive();
+        // Если дата и время не менялись — сохраняем состояние напоминания,
+        // чтобы уже отправленное напоминание не сработало повторно.
+        let changed_when = se.new.date != se.orig.date || se.new.start != se.orig.start;
+        let mut new_version = se.new.clone();
+        if !changed_when {
+            new_version.reminder_sent = se.orig.reminder_sent;
+        }
         {
             let mut a = self.activities.lock().unwrap();
             if apply_one {
                 if let Some(pos) = a.iter().position(|x| x.id == se.id) {
-                    a[pos] = se.new.clone();
+                    a[pos] = new_version;
                 }
             } else {
                 // Сдвиг даты: только если редактировали будущую запись и дата поменялась.
@@ -1865,7 +1880,7 @@ impl TheraplanApp {
                     }
                     if x.id == se.id {
                         // Редактируемая запись получает новую версию целиком.
-                        *x = se.new.clone();
+                        *x = new_version.clone();
                         continue;
                     }
                     let old_date = x.date;
@@ -1873,6 +1888,8 @@ impl TheraplanApp {
                     if let Some(d) = delta {
                         if old_date >= se.orig.date {
                             x.date = x.date + d;
+                            // Перенос даты — напоминание сработает заново.
+                            x.reminder_sent = false;
                         }
                     }
                 }
@@ -1902,7 +1919,7 @@ impl TheraplanApp {
             .iter()
             .find(|x| x.id == id)
             .map(|x| x.date);
-        let (count, future_count, from_count) = {
+        let (count, future_count, from_count, hist_from_count) = {
             let a = self.activities.lock().unwrap();
             let c = a.iter().filter(|x| x.series == Some(series_id)).count();
             let f = a
@@ -1912,9 +1929,17 @@ impl TheraplanApp {
             let m = clicked_date
                 .map(|d| a.iter().filter(|x| x.series == Some(series_id) && x.date >= d).count())
                 .unwrap_or(0);
-            (c, f, m)
+            let h = clicked_date
+                .map(|d| {
+                    a.iter()
+                        .filter(|x| x.series == Some(series_id) && x.date >= d && x.date < today)
+                        .count()
+                })
+                .unwrap_or(0);
+            (c, f, m, h)
         };
         let mut action: Option<Action> = None;
+        let mut cancel = false;
         let mut open = true;
 
         egui::Window::new(RichText::new("Удалить повторяющееся событие").size(16.0).strong())
@@ -1942,18 +1967,30 @@ impl TheraplanApp {
                     }
                     ui.add_space(4.0);
                     if let Some(d) = clicked_date {
-                        if from_count > 1
-                            && ui
-                                .add_sized(
-                                    [ui.available_width(), 32.0],
-                                    egui::Button::new(format!(
-                                        "Удалить эти и последующие ({from_count})"
-                                    )),
+                        if from_count > 1 {
+                            let btn = if hist_from_count > 0 {
+                                format!(
+                                    "Удалить записи с этой даты: {from_count} (в т.ч. {hist_from_count} прошедших)"
                                 )
+                            } else {
+                                format!("Удалить эти и последующие ({from_count})")
+                            };
+                            if ui
+                                .add_sized([ui.available_width(), 32.0], egui::Button::new(btn))
                                 .clicked()
                             {
                                 action = Some(Action::DeleteActivitySeriesFrom(series_id, d));
                             }
+                            if hist_from_count > 0 {
+                                ui.label(
+                                    RichText::new(
+                                        "В удаление попадают прошедшие записи — вернуть их будет нельзя.",
+                                    )
+                                    .size(12.0)
+                                    .color(MUTED),
+                                );
+                            }
+                        }
                     }
                     ui.add_space(4.0);
                     // «Вся серия» не удаляет историю: она останется, когда клик по прошлой записи.
@@ -1975,12 +2012,12 @@ impl TheraplanApp {
                         .add_sized([ui.available_width(), 26.0], egui::Button::new("Отмена"))
                         .clicked()
                     {
-                        action = None;
+                        cancel = true;
                     }
                 });
             });
 
-        if !open {
+        if !open || cancel {
             self.activity_delete_prompt = None;
             return;
         }
@@ -2004,6 +2041,7 @@ impl TheraplanApp {
             .count();
         let mut apply_one = false;
         let mut apply_all = false;
+        let mut cancel = false;
         let mut open = true;
 
         egui::Window::new(RichText::new("Изменить повторяющуюся запись").size(16.0).strong())
@@ -2020,8 +2058,10 @@ impl TheraplanApp {
                     ui.add_space(4.0);
                     ui.label(
                         RichText::new(
-                            "Клиент, время, длительность и стоимость применяются ко всей серии; \
-                             заметка — только к этой встрече.",
+                            "Клиент, время и длительность применяются ко всей серии; \
+                             заметка — только к этой встрече. Стоимость меняется только \
+                             у неоплаченных встреч. При переносе времени напоминание \
+                             сработает заново по новому времени.",
                         )
                         .size(12.0)
                         .color(MUTED),
@@ -2051,25 +2091,29 @@ impl TheraplanApp {
                         .add_sized([ui.available_width(), 26.0], egui::Button::new("Отмена"))
                         .clicked()
                     {
-                        apply_all = false;
-                        apply_one = false;
+                        cancel = true;
                     }
                 });
             });
 
-        if !open || (!apply_all && !apply_one) {
-            if !open {
-                self.series_edit = None;
-            }
+        if !open || cancel {
+            self.series_edit = None;
             return;
         }
         self.series_edit = None;
         let today = Local::now().date_naive();
+        // Если дата и время не менялись — сохраняем состояние напоминания,
+        // чтобы уже отправленное напоминание не сработало повторно.
+        let changed_when = se.new.date != se.orig.date || se.new.start != se.orig.start;
+        let mut new_version = se.new.clone();
+        if !changed_when {
+            new_version.reminder_sent = se.orig.reminder_sent;
+        }
         {
             let mut g = self.sessions.lock().unwrap();
             if apply_one {
                 if let Some(pos) = g.iter().position(|x| x.id == se.id) {
-                    g[pos] = se.new.clone();
+                    g[pos] = new_version;
                 }
             } else {
                 // Сдвиг даты: только если редактировали будущую запись и дата поменялась.
@@ -2084,7 +2128,7 @@ impl TheraplanApp {
                     }
                     if s.id == se.id {
                         // Редактируемая встреча получает новую версию целиком.
-                        *s = se.new.clone();
+                        *s = new_version.clone();
                         continue;
                     }
                     let old_date = s.date;
@@ -2092,6 +2136,8 @@ impl TheraplanApp {
                     if let Some(d) = delta {
                         if old_date >= se.orig.date {
                             s.date = s.date + d;
+                            // Перенос даты — напоминание сработает заново.
+                            s.reminder_sent = false;
                         }
                     }
                 }
@@ -2187,7 +2233,7 @@ impl TheraplanApp {
             .iter()
             .find(|s| s.id == id)
             .map(|s| s.date);
-        let (count, future_count, from_count) = {
+        let (count, future_count, from_count, hist_from_count) = {
             let g = self.sessions.lock().unwrap();
             let c = g.iter().filter(|s| s.series == Some(series_id)).count();
             let f = g
@@ -2197,9 +2243,17 @@ impl TheraplanApp {
             let m = clicked_date
                 .map(|d| g.iter().filter(|s| s.series == Some(series_id) && s.date >= d).count())
                 .unwrap_or(0);
-            (c, f, m)
+            let h = clicked_date
+                .map(|d| {
+                    g.iter()
+                        .filter(|s| s.series == Some(series_id) && s.date >= d && s.date < today)
+                        .count()
+                })
+                .unwrap_or(0);
+            (c, f, m, h)
         };
         let mut action: Option<Action> = None;
+        let mut cancel = false;
         let mut open = true;
 
         egui::Window::new(RichText::new("Удалить повторяющуюся запись").size(16.0).strong())
@@ -2227,16 +2281,30 @@ impl TheraplanApp {
                     }
                     ui.add_space(4.0);
                     if let Some(d) = clicked_date {
-                        if from_count > 1
-                            && ui
-                                .add_sized(
-                                    [ui.available_width(), 32.0],
-                                    egui::Button::new(format!("Удалить эту и последующие ({from_count})")),
+                        if from_count > 1 {
+                            let btn = if hist_from_count > 0 {
+                                format!(
+                                    "Удалить записи с этой даты: {from_count} (в т.ч. {hist_from_count} прошедших)"
                                 )
+                            } else {
+                                format!("Удалить эту и последующие ({from_count})")
+                            };
+                            if ui
+                                .add_sized([ui.available_width(), 32.0], egui::Button::new(btn))
                                 .clicked()
                             {
                                 action = Some(Action::DeleteSeriesFrom(series_id, d));
                             }
+                            if hist_from_count > 0 {
+                                ui.label(
+                                    RichText::new(
+                                        "В удаление попадают прошедшие записи — вернуть их будет нельзя.",
+                                    )
+                                    .size(12.0)
+                                    .color(MUTED),
+                                );
+                            }
+                        }
                     }
                     ui.add_space(4.0);
                     // «Вся серия» не удаляет историю: она останется, когда клик по прошлой записи.
@@ -2258,12 +2326,12 @@ impl TheraplanApp {
                         .add_sized([ui.available_width(), 26.0], egui::Button::new("Отмена"))
                         .clicked()
                     {
-                        action = None;
+                        cancel = true;
                     }
                 });
             });
 
-        if !open {
+        if !open || cancel {
             self.delete_prompt = None;
             return;
         }
@@ -2389,7 +2457,7 @@ impl TheraplanApp {
                 ui.add_space(8.0);
 
                 ui.columns(2, |c| {
-                    c[0].label(RichText::new("Стоимость").size(12.5).color(MUTED));
+                    c[0].label(RichText::new("Стоимость за одну встречу").size(12.5).color(MUTED));
                     c[0].add(
                         egui::TextEdit::singleline(&mut d.fee_str)
                             .hint_text("не указана")
@@ -2576,7 +2644,7 @@ impl TheraplanApp {
                 ui.add_space(8.0);
 
                 ui.columns(2, |c| {
-                    c[0].label(RichText::new("Стоимость (трата)").size(12.5).color(MUTED));
+                    c[0].label(RichText::new("Стоимость за одно событие").size(12.5).color(MUTED));
                     c[0].add(
                         egui::TextEdit::singleline(&mut d.cost_str)
                             .hint_text("не указана")

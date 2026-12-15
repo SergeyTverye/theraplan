@@ -495,17 +495,26 @@ pub fn repeat_dates_from(
 /// `new` — новая версия записи из формы редактирования, `is_target` — это та запись,
 /// которую редактировали. Правила:
 /// - имя клиента и формат (онлайн/очно) обновляются у всех записей серии, включая прошлые;
-/// - время начала, длительность, стоимость и напоминание обновляются только у текущих
+/// - время начала, длительность, напоминание обновляются только у текущих
 ///   и будущих встреч — исторические остаются как прошли;
+/// - стоимость обновляется только у текущих и будущих НЕоплаченных встреч:
+///   у уже оплаченных цена не меняется (её можно изменить отдельно — «только эта встреча»);
 /// - заметка и дата меняются только у редактируемой записи;
-/// - отметка «оплачено» и флаг отправленного напоминания не затрагиваются.
+/// - отметка «оплачено» не затрагивается;
+/// - при смене времени начала напоминание переактивируется: флаг отправленного
+///   напоминания сбрасывается, чтобы напоминание пришло по новому времени.
 pub fn apply_series_edit(s: &mut Session, new: &Session, is_target: bool, today: NaiveDate) {
     s.client = new.client.clone();
     s.kind = new.kind;
     if s.date >= today {
+        if s.start != new.start {
+            s.reminder_sent = false;
+        }
         s.start = new.start;
         s.duration_min = new.duration_min;
-        s.fee = new.fee;
+        if !s.paid {
+            s.fee = new.fee;
+        }
         s.reminder_min = new.reminder_min;
     }
     if is_target {
@@ -519,17 +528,26 @@ pub fn apply_series_edit(s: &mut Session, new: &Session, is_target: bool, today:
 /// `new` — новая версия события из формы редактирования, `is_target` — это та запись,
 /// которую редактировали. Правила (как у встреч с клиентами):
 /// - название и тип события обновляются у всех записей серии, включая прошлые;
-/// - время начала, длительность, стоимость и напоминание обновляются только у текущих
+/// - время начала, длительность и напоминание обновляются только у текущих
 ///   и будущих записей — исторические остаются как прошли;
+/// - стоимость обновляется только у текущих и будущих НЕоплаченных записей:
+///   у уже оплаченных цена не меняется (её можно изменить отдельно — «только это событие»);
 /// - заметка и дата меняются только у редактируемой записи;
-/// - отметка «оплачено» и флаг отправленного напоминания не затрагиваются.
+/// - отметка «оплачено» не затрагивается;
+/// - при смене времени начала напоминание переактивируется: флаг отправленного
+///   напоминания сбрасывается, чтобы напоминание пришло по новому времени.
 pub fn apply_activity_series_edit(a: &mut Activity, new: &Activity, is_target: bool, today: NaiveDate) {
     a.title = new.title.clone();
     a.kind = new.kind;
     if a.date >= today {
+        if a.start != new.start {
+            a.reminder_sent = false;
+        }
         a.start = new.start;
         a.duration_min = new.duration_min;
-        a.cost = new.cost;
+        if !a.paid {
+            a.cost = new.cost;
+        }
         a.reminder_min = new.reminder_min;
     }
     if is_target {
@@ -549,6 +567,16 @@ fn trim_fee(f: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn mk_with_time(id: u64, start: NaiveTime, cost: f64) -> Activity {
+        let date = NaiveDate::from_ymd_opt(2026, 12, 21).unwrap();
+        let mut d = ActivityDraft::new(date, 30);
+        d.title = "Интервизия".to_owned();
+        d.with_time = true;
+        d.time_str = start.format("%H:%M").to_string();
+        d.cost_str = format!("{cost}");
+        d.build_for(id, date, Some(5), Some(RepeatKind::Weekly)).unwrap()
+    }
 
     fn draft_with(time_str: &str, fee_str: &str, client: &str) -> Draft {
         let mut d = Draft::new(NaiveDate::from_ymd_opt(2026, 12, 10).unwrap(), 30);
@@ -731,6 +759,82 @@ mod tests {
         assert!(d.build(1).unwrap().start_local().is_none());
         d.with_time = true;
         assert!(d.build(1).unwrap().start_local().is_some());
+    }
+
+    #[test]
+    fn series_edit_resets_reminder_on_time_change() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 14).unwrap();
+        let fut = sess(2, NaiveDate::from_ymd_opt(2026, 12, 21).unwrap(), 10);
+        let new = sess(2, NaiveDate::from_ymd_opt(2026, 12, 21).unwrap(), 15);
+        // Время напоминания уже было отправлено до переноса.
+        let mut past_state = fut.clone();
+        past_state.reminder_sent = true;
+
+        let mut s = past_state.clone();
+        apply_series_edit(&mut s, &new, false, today);
+        assert!(!s.reminder_sent, "напоминание должно сработать заново после переноса");
+        assert_eq!(s.start, new.start);
+    }
+
+    #[test]
+    fn series_edit_keeps_sent_when_time_unchanged() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 14).unwrap();
+        let fut = sess(2, NaiveDate::from_ymd_opt(2026, 12, 21).unwrap(), 10);
+        let mut fut = fut;
+        fut.reminder_sent = true;
+        let new = sess(2, NaiveDate::from_ymd_opt(2026, 12, 21).unwrap(), 10);
+
+        let mut s = fut.clone();
+        apply_series_edit(&mut s, &new, false, today);
+        assert!(s.reminder_sent, "без переноса времени напоминание не должно повторяться");
+    }
+
+    #[test]
+    fn series_edit_preserves_fee_of_paid_sessions() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 14).unwrap();
+        let mut paid_fut = sess(2, NaiveDate::from_ymd_opt(2026, 12, 21).unwrap(), 10);
+        paid_fut.paid = true;
+        paid_fut.fee = Some(1500.0);
+        let mut new = sess(2, NaiveDate::from_ymd_opt(2026, 12, 21).unwrap(), 10);
+        new.fee = Some(2000.0);
+
+        let mut s = paid_fut.clone();
+        apply_series_edit(&mut s, &new, false, today);
+        assert_eq!(s.fee, Some(1500.0), "цена оплаченной встречи не меняется");
+
+        let mut unpaid = sess(3, NaiveDate::from_ymd_opt(2026, 12, 28).unwrap(), 10);
+        unpaid.fee = Some(1500.0);
+        let mut s2 = unpaid.clone();
+        apply_series_edit(&mut s2, &new, false, today);
+        assert_eq!(s2.fee, Some(2000.0), "цена неоплаченной встречи обновляется");
+    }
+
+    #[test]
+    fn activity_series_edit_resets_reminder_and_keeps_paid_cost() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 14).unwrap();
+        let mk = |id: u64| mk_with_time(id, NaiveTime::from_hms_opt(18, 0, 0).unwrap(), 1000.0);
+        let paid = mk(1);
+        let mut paid = paid;
+        paid.paid = true;
+        paid.reminder_sent = true;
+        let new = mk_with_time(1, NaiveTime::from_hms_opt(18, 0, 0).unwrap(), 1500.0);
+
+        // Оплаченное событие: стоимость сохраняется.
+        let mut a = paid.clone();
+        apply_activity_series_edit(&mut a, &new, false, today);
+        assert_eq!(a.cost, Some(1000.0), "цена оплаченного события не меняется");
+        assert!(a.paid);
+
+        // Неоплаченное: стоимость обновляется, напоминание сбрасывается (время изменилось).
+        let mut moved = mk(2);
+        moved.paid = false;
+        moved.cost = Some(1000.0);
+        moved.reminder_sent = true;
+        let new2 = mk_with_time(2, NaiveTime::from_hms_opt(19, 0, 0).unwrap(), 1500.0);
+        let mut a2 = moved.clone();
+        apply_activity_series_edit(&mut a2, &new2, false, today);
+        assert_eq!(a2.cost, Some(1500.0));
+        assert!(!a2.reminder_sent);
     }
 
     #[test]
