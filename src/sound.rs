@@ -107,6 +107,8 @@ fn build_wav(tones: &[(u32, u32)]) -> Vec<u8> {
 mod tests {
     use super::*;
 
+    // build_wav существует только вне Windows — тест собираем с той же cfg.
+    #[cfg(not(target_os = "windows"))]
     #[test]
     fn wav_header_is_consistent() {
         let wav = build_wav(&[(440, 100)]);
